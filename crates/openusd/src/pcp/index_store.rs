@@ -5,41 +5,48 @@
 //! path, together with the reverse `(layer, site) → prim-index-path`
 //! [`Dependencies`] map that drives surgical invalidation. The two are written
 //! and dropped in lockstep — every insert registers dependencies and every
-//! removal retracts them — so the store exposes only paired mutations, never raw
-//! mutable access to either map. A removal records the dropped prim in the
+//! removal retracts them — so the store exposes only paired mutations, never
+//! raw mutable access to either map. A removal records the dropped prim in the
 //! work set, which keeps the stacks it owned until settlement rebuilds or
-//! retires it.
-//! [`IndexCache`](super::index_cache::IndexCache) holds one and coordinates the
-//! cross-cutting concerns (transient query errors, the prototype registry, the
-//! value-clip cache) around the store's index and dependency queries.
+//! retires it. [`IndexCache`](super::index_cache::IndexCache) holds one and
+//! coordinates the cross-cutting concerns (transient query errors, the
+//! prototype registry, the value-clip cache) around the store's index and
+//! dependency queries.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::iter;
 use std::mem;
 use std::slice;
 
 use crate::sdf::{self, Path};
+use crate::tf;
 
-use super::dependencies::Dependencies;
+use super::dependencies::{Dependencies, Registration};
 use super::diagnostics::Diagnostics;
 use super::instancing::RetiredPrototype;
-use super::layer_graph::{LayerGraph, LayerView};
+use super::layer_graph::{GraphState, LayerRead, LayerView};
 use super::layer_stack::{LayerStackId, StackMarks};
 use super::prim_index::{CompositionContext, NodeRuns, PrimEntry, PrimIndex, TargetMemo, TargetMemoKey};
-use super::prim_indexer::ExprVarDeps;
 use super::{CompositionDiagnostic, LayerId, QueryError};
 
 /// Per-prim composition index storage with dependency tracking. See the
 /// [module docs](self).
 #[derive(Default)]
 pub(super) struct IndexStore {
-    /// Per-prim composition records, keyed by composed path. A [`sdf::PathTable`]
-    /// so [`remove_subtrees`](Self::remove_subtrees) erases an invalidated
-    /// subtree by a namespace walk.
+    /// Per-prim composition records, keyed by composed path. A
+    /// [`sdf::PathTable`] so [`remove_subtrees`](Self::remove_subtrees) erases
+    /// an invalidated subtree by a namespace walk.
     entries: sdf::PathTable<PrimEntry>,
     /// Reverse `(layer, site) → prim-index-path` map for surgical invalidation,
-    /// kept in lockstep with `entries`.
+    /// kept in lockstep with `entries`, but for the registrations
+    /// [`unfiled`](Self::unfiled) holds.
     deps: Dependencies,
+    /// While filing is deferred ([`defer_filing`](Self::defer_filing)), the
+    /// registrations of the entries [`insert`](Self::insert) cached since
+    /// the dependencies were last read or changed, which are filed together
+    /// before they next are.
+    unfiled: Option<Vec<(Path, Registration)>>,
     /// Sentinel returned by [`cached`](Self::cached) for a path left uncached
     /// because its build demanded a not-yet-loaded layer.
     empty_index: PrimIndex,
@@ -82,6 +89,101 @@ pub(super) struct IndexStore {
     /// The failed assets the entries removals dropped had recorded
     /// ([`take_dropped_failures`](Self::take_dropped_failures)).
     dropped_failures: Vec<String>,
+    /// Who the work that removals and retirements queue is recorded for
+    /// ([`set_owner`](Self::set_owner)): `None` while no one is told of it.
+    owner: Option<Owner>,
+    /// The walk work: each path whose instances settlement registers, for
+    /// the owner the prototypes it composes are reported for
+    /// ([`queue_walk`](Self::queue_walk)).
+    walks: sdf::PathTable<WalkItem>,
+    /// Whether a removal queues its paths to walk
+    /// ([`set_walking`](Self::set_walking)): off while a change is applied,
+    /// whose removals can name a layer's own paths.
+    quiet_removals: bool,
+    /// Whether walk work is queued at all
+    /// ([`set_complete`](Self::set_complete)): on while someone is told every
+    /// prototype a resynced subtree holds.
+    complete: bool,
+}
+
+/// Who a unit of settlement work, and what settling it registers, is
+/// reported for. The id is the stage's to hand out and to map to a notice:
+/// `pcp` compares ids, which grow with the order they were handed out in,
+/// and interprets only whether an owner is least ([`least`](Self::least)).
+/// A least owner orders below every other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Owner {
+    /// Whether the owner outranks the least ones in a claim.
+    ranked: bool,
+    /// The stage's id for the owner.
+    id: u64,
+}
+
+impl Owner {
+    /// The least owner with the first id.
+    pub(crate) const LEAST: Self = Self::least(0);
+
+    /// The owner with `id` that outranks the least ones.
+    pub(crate) const fn new(id: u64) -> Self {
+        Self { ranked: true, id }
+    }
+
+    /// The owner with `id` that every other owner outranks in a claim
+    /// ([`IndexStore::claim`]), whatever path either's work covers.
+    pub(crate) const fn least(id: u64) -> Self {
+        Self { ranked: false, id }
+    }
+
+    /// The stage's id for the owner.
+    pub(crate) const fn id(self) -> u64 {
+        self.id
+    }
+
+    /// Who owns work `held` owned once this owner's change reaches it: this
+    /// owner, unless it is least and `held` is not.
+    fn over(self, held: Option<Owner>) -> Owner {
+        held.filter(|held| held.ranked && !self.ranked).unwrap_or(self)
+    }
+}
+
+/// A path whose instances settlement registers
+/// ([`IndexStore::queue_walk`]).
+#[derive(Debug, Clone)]
+pub(super) struct WalkItem {
+    /// The walk of the prim itself.
+    pub(super) here: Walk,
+    /// The walk of the prim's descendants, when the item covers its subtree.
+    pub(super) below: Option<Walk>,
+    /// The round the walk last failed in.
+    pub(super) failed_in: Option<u64>,
+}
+
+impl WalkItem {
+    /// The owners the item's parts are walked for.
+    fn owners(&self) -> impl Iterator<Item = Owner> {
+        iter::once(self.here.owner).chain(self.below.map(|walk| walk.owner))
+    }
+}
+
+/// Who one part of a [`WalkItem`] is walked for.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Walk {
+    /// Whether an invalidation or a resync queued the walk, and not a walk
+    /// of a parent's children or of a materialized namespace.
+    pub(super) change: bool,
+    /// Who the prototypes the walk registers are reported for.
+    pub(super) owner: Owner,
+}
+
+impl Walk {
+    /// The walk that keeps a path queued by both, by the precedence of a
+    /// claim ([`IndexStore::claim`]): any other owner's outranks a least
+    /// one's ([`Owner::least`]), then a change's outranks a walk's that only
+    /// reaches the path, then the newer owner's.
+    fn merge(self, other: Walk) -> Walk {
+        let key = |walk: Walk| (walk.owner.ranked, walk.change, walk.owner);
+        if key(other) > key(self) { other } else { self }
+    }
 }
 
 /// A cached prim a removal dropped, waiting in the work set.
@@ -92,9 +194,44 @@ pub(super) struct Unsettled {
     /// The last attempt to settle the prim, when it failed: the error's
     /// text and the round it failed in.
     failure: Option<(String, u64)>,
-    /// Whether the prim was rebuilt once already and dropped again to try
-    /// the targets its rebuild failed to load ([`retry_failed`](IndexStore::retry_failed)).
+    /// Whether the prim was rebuilt once already and dropped again to try the
+    /// targets its rebuild failed to load
+    /// ([`retry_failed`](IndexStore::retry_failed)).
     retried: bool,
+    /// Who the prim's settlement is reported for.
+    owner: Option<Owner>,
+}
+
+/// A composed prim as [`IndexStore::insert`] caches it: its index and what
+/// the entry records beside it. Each is read off the index on the thread
+/// that composed it, so caching the prim reads nothing more.
+pub(super) struct Cacheable {
+    /// The composed index.
+    index: PrimIndex,
+    /// The stacks the entry owns ([`owned_stacks`]).
+    stacks: Box<[LayerStackId]>,
+    /// The recoverable errors its build recorded.
+    errors: Diagnostics,
+    /// Its inconsistent-property-type conflicts.
+    property_errors: Diagnostics,
+}
+
+impl Cacheable {
+    /// `index` with the `errors` its build recorded and its
+    /// `property_errors`, and the stacks it owns, read here.
+    pub(super) fn new(index: PrimIndex, errors: Diagnostics, property_errors: Diagnostics) -> Self {
+        Self {
+            stacks: owned_stacks(&index).into_iter().collect(),
+            index,
+            errors,
+            property_errors,
+        }
+    }
+
+    /// The composed index.
+    pub(super) fn index(&self) -> &PrimIndex {
+        &self.index
+    }
 }
 
 /// Validity token for a cached answer about one composed prim.
@@ -139,9 +276,16 @@ pub(crate) struct ScopedInvalidation {
     pub scope: ValueScope,
     /// Whether the prim's composed property set may have changed, so the
     /// property-derived diagnostics recorded against it no longer describe it.
-    /// Set by a property spec appearing or vanishing; a value moving under an
-    /// unchanged spec leaves the set alone.
+    /// Set by a property spec appearing or vanishing and by a change to a
+    /// `propertyChildren` list; a value moving under an unchanged spec leaves
+    /// the set alone.
     pub properties: bool,
+    /// Whether the prim's composed child names may have changed, which drops
+    /// the names memoized for it ([`PrimEntry::children`]).
+    /// Set by a change to a `primChildren` list, a name gained or lost or the
+    /// names reordered, and by a children reorder
+    /// ([`sdf::ChangeFlags::REORDER_CHILDREN`]).
+    pub children: bool,
     /// Resolved-target memos to drop — a `targetPaths` / `connectionPaths` edit
     /// changed a relationship or connection this prim composes in place, or one
     /// it reads through an arc. The prim's other relationships and connections
@@ -152,6 +296,60 @@ pub(crate) struct ScopedInvalidation {
     /// clip metadata changed, or an expression variable an `asset` value
     /// reads.
     pub clips: bool,
+}
+
+/// What one change round's spec-tier refresh found across its sites
+/// ([`IndexStore::refresh_specs`]), each prim in one partition.
+#[derive(Default)]
+pub(super) struct SpecRescan {
+    /// The indices refreshed in place, each with the fresh node runs
+    /// [`IndexStore::splice_spec_stacks`] splices into its spec stack.
+    pub(super) refreshed: sdf::PathMap<NodeRuns>,
+    /// The indices an in-place refresh cannot make current, to drop.
+    pub(super) rebuild: sdf::PathSet,
+    /// The indices in which a node an arc introduced gained or lost its specs
+    /// ([`SpecRefresh::arc_specs_changed`](crate::pcp::prim_index::SpecRefresh::arc_specs_changed)),
+    /// whichever partition they landed in.
+    pub(super) rekeyed: sdf::PathSet,
+    /// The prims an added spec reaches through an ancestor's dependency that
+    /// have no index cached (C++ `DidChangeSpecs` finding no prim index, which
+    /// it marks significant).
+    pub(super) uncached: sdf::PathSet,
+    /// The indices whose first opinion the round added or whose last it
+    /// removed ([`PrimIndex::is_empty`](super::PrimIndex::is_empty) flipped),
+    /// whichever partition they landed in: the prim appeared or vanished.
+    pub(super) appeared: sdf::PathSet,
+    /// Whether the rescan sorts the prims it reaches into
+    /// [`spelled`](Self::spelled) and [`dependents`](Self::dependents), for a
+    /// report of what it reached: both stay empty otherwise.
+    pub(super) report: bool,
+    /// The prims the rescan reached by being spelled like a site in a layer
+    /// outside the stage's root layer stack, through their layer-agnostic
+    /// self-registration. Such a prim is no dependent of that site.
+    pub(super) spelled: sdf::PathSet,
+    /// The prims the rescan reached as dependents of a site. A prim here is
+    /// reported whatever else [`spelled`](Self::spelled) holds for it.
+    pub(super) dependents: sdf::PathSet,
+    /// The last layer [`in_root_stack`](Self::in_root_stack) was asked
+    /// about, with its answer.
+    pub(super) root_stack: Option<(LayerId, bool)>,
+}
+
+impl SpecRescan {
+    /// Whether `layer` is in the stage's root layer stack
+    /// ([`LayerGraph::in_root_stack`](super::LayerGraph::in_root_stack)),
+    /// remembered for the last layer asked: a round's sites come grouped by
+    /// layer.
+    fn in_root_stack(&mut self, graph: &LayerView<'_>, layer: LayerId) -> bool {
+        match self.root_stack {
+            Some((asked, answer)) if asked == layer => answer,
+            _ => {
+                let answer = graph.in_root_stack(layer);
+                self.root_stack = Some((layer, answer));
+                answer
+            }
+        }
+    }
 }
 
 /// How far a value-tier invalidation reaches from the prim it is recorded at.
@@ -168,8 +366,8 @@ pub(crate) enum ValueScope {
 
 #[cfg(test)]
 impl IndexStore {
-    /// Every cached entry's path and current stamp, for a test that measures how
-    /// far an edit's restaling reached by diffing two snapshots.
+    /// Every cached entry's path and current stamp, for a test that measures
+    /// how far an edit's restaling reached by diffing two snapshots.
     pub(super) fn revisions(&self) -> Vec<(Path, PrimRevision)> {
         self.entries
             .iter()
@@ -206,22 +404,32 @@ impl IndexStore {
         self.entries.len()
     }
 
-    /// The whole per-prim table, for the builder and relocate evaluation to read
-    /// already-composed indices keyed by stage path.
+    /// The whole per-prim table, for the builder and relocate evaluation to
+    /// read already-composed indices keyed by stage path.
     pub(super) fn entries(&self) -> &sdf::PathTable<PrimEntry> {
         &self.entries
     }
 
-    /// Read-only access to the dependency map for change-driven invalidation.
+    /// Read-only access to the dependency map for change-driven
+    /// invalidation, which runs while filing is not deferred
+    /// ([`defer_filing`](Self::defer_filing)).
     pub(super) fn dependencies(&self) -> &Dependencies {
+        debug_assert!(self.unfiled.is_none(), "the dependencies read while filing is deferred");
         &self.deps
     }
 
-    /// Every recoverable build error across all cached entries, for
-    /// [`composition_errors`](super::index_cache::IndexCache::composition_errors).
+    /// Every recoverable build error across all cached entries, in the path
+    /// order of the prims that recorded them, for
+    /// [`composition_errors`](super::IndexCache::composition_errors).
     pub(super) fn errors(&self) -> impl Iterator<Item = &CompositionDiagnostic> {
-        self.entries
+        let mut erring: Vec<(&Path, &PrimEntry)> = self
+            .entries
             .iter()
+            .filter(|(_, entry)| !entry.errors.is_empty() || !entry.property_errors.is_empty())
+            .collect();
+        erring.sort_unstable_by_key(|(path, _)| *path);
+        erring
+            .into_iter()
             .flat_map(|(_, entry)| entry.errors.iter().chain(entry.property_errors.iter()))
     }
 
@@ -239,26 +447,20 @@ impl IndexStore {
     }
 
     /// Replaces a cached entry's property-derived diagnostics
-    /// ([`PrimEntry::property_errors`]), returning whether an entry was there to
-    /// hold them.
+    /// ([`PrimEntry::property_errors`]), when one is cached at `path`.
     ///
-    /// Wholesale replacement, because these are recomputed from the prim's whole
-    /// composed property set every time that set may have moved: a conflict the
-    /// recomputation no longer finds is one the edit fixed. The build's
-    /// graph-derived diagnostics arrive separately, with
-    /// [`insert`](Self::insert).
-    pub(super) fn replace_property_errors(&mut self, path: &Path, diagnostics: Diagnostics) -> bool {
-        match self.entries.get_mut(path) {
-            Some(entry) => {
-                entry.property_errors = diagnostics;
-                true
-            }
-            None => false,
+    /// Wholesale replacement, because these are recomputed from the prim's
+    /// whole composed property set every time that set may have moved: a
+    /// conflict the recomputation no longer finds is one the edit fixed. The
+    /// ones the build found arrive with the entry ([`insert`](Self::insert)).
+    pub(super) fn replace_property_errors(&mut self, path: &Path, diagnostics: Diagnostics) {
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.property_errors = diagnostics;
         }
     }
 
-    /// Clears every entry's recorded build errors in place, keeping the indices —
-    /// the test-only reset of accumulated diagnostics.
+    /// Clears every entry's recorded build errors in place, keeping the indices
+    /// — the test-only reset of accumulated diagnostics.
     #[cfg(test)]
     pub(super) fn clear_errors(&mut self) {
         for (_, entry) in self.entries.iter_mut() {
@@ -267,29 +469,65 @@ impl IndexStore {
         }
     }
 
-    /// Caches `index` at `path` with the `context` its children inherit and its
-    /// build `errors`, registering its dependencies — the `(layer, site)` map
-    /// derived from the index plus the build's per-stack expression-variable
-    /// names (`expr_var_deps`). The single insertion point: entries and
-    /// dependencies are written together. Returns whether it settled a
-    /// work-set entry at `path`.
+    /// Reserves room for `additional` more entries, for a batch of inserts
+    /// to cache without growing the table between them.
+    pub(super) fn reserve(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+    }
+
+    /// Defers the filing of what [`insert`](Self::insert) registers until
+    /// the dependencies are next read or changed, or filing resumes
+    /// ([`resume_filing`](Self::resume_filing)). The registrations of a run
+    /// of inserts are then filed as one batch.
+    pub(super) fn defer_filing(&mut self) {
+        debug_assert!(self.unfiled.is_none(), "filing is deferred already");
+        self.unfiled = Some(Vec::new());
+    }
+
+    /// Files the registrations [`defer_filing`](Self::defer_filing) held
+    /// back, and files each later one as it is made.
+    pub(super) fn resume_filing(&mut self) {
+        if let Some(batch) = self.unfiled.take() {
+            self.deps.add_all(batch);
+        }
+    }
+
+    /// The dependencies, with every registration filed.
+    fn deps_mut(&mut self) -> &mut Dependencies {
+        if let Some(batch) = &mut self.unfiled
+            && !batch.is_empty()
+        {
+            self.deps.add_all(mem::take(batch));
+        }
+        &mut self.deps
+    }
+
+    /// Caches `prim` at `path` with the `context` its children inherit,
+    /// registering its dependencies: the `registration` derived from the
+    /// index and its build ([`Registration::of`]), filed now or, while
+    /// filing is deferred ([`defer_filing`](Self::defer_filing)), with the
+    /// batch the store files next. Returns whether it settled a work-set
+    /// entry at `path`.
     pub(super) fn insert(
         &mut self,
-        graph: &LayerGraph,
         path: &Path,
-        index: PrimIndex,
+        prim: Cacheable,
         context: CompositionContext,
-        errors: Diagnostics,
-        expr_var_deps: ExprVarDeps,
+        registration: Registration,
     ) -> bool {
         // Owner counts pair one increment per entry with one decrement at its
         // removal; a silent overwrite would double-count.
         debug_assert!(!self.entries.contains_key(path), "insert over a cached entry");
-        self.own_stacks(owned_stacks(&index));
+        let Cacheable {
+            index,
+            stacks,
+            errors,
+            property_errors,
+        } = prim;
+        self.own_stacks(stacks);
         // A prim the work set held is rebuilt: the new entry counts its own
         // stacks, so the dropped index's stop being owned.
         let settled = self.settle(path);
-        self.deps.add(path, &index, graph, expr_var_deps);
         let revision = self.mint_revision();
         self.entries.insert(
             path.clone(),
@@ -297,13 +535,18 @@ impl IndexStore {
                 index,
                 context,
                 errors,
-                property_errors: Diagnostics::default(),
+                property_errors,
                 resolved_targets: HashMap::new(),
+                children: None,
                 instanceable: None,
                 revision,
                 built: revision,
             },
         );
+        match &mut self.unfiled {
+            Some(batch) => batch.push((path.clone(), registration)),
+            None => self.deps.add(path, registration),
+        }
         settled
     }
 
@@ -334,11 +577,12 @@ impl IndexStore {
     }
 
     /// Stamps a fresh revision on the cached entry at `path`, dropping the
-    /// resolved-target memos at `keys` with it — the scoped restale, for a
-    /// mutation that changed what the prim composes without changing its graph.
+    /// resolved-target memos at `keys` with it, and its child names with
+    /// `children` — the scoped restale, for a mutation that changed what the
+    /// prim composes without changing its graph.
     ///
     /// A path with no cached entry is a no-op: nothing there holds an answer.
-    pub(super) fn restale(&mut self, path: &Path, keys: &BTreeSet<TargetMemoKey>) {
+    pub(super) fn restale(&mut self, path: &Path, keys: &BTreeSet<TargetMemoKey>, children: bool) {
         // Minted only once the entry is known to be there: a dependency fanout
         // names plenty of paths nothing is cached at, and a value handed to no
         // entry is a counter step spent on nothing.
@@ -351,23 +595,26 @@ impl IndexStore {
             for key in keys {
                 entry.resolved_targets.remove(key);
             }
+            if children {
+                entry.children = None;
+            }
         }
     }
 
-    /// [`restale`](Self::restale) for `prefix` and every cached descendant — the
-    /// reach of a mutation that follows namespace, such as a clip set an
+    /// [`restale`](Self::restale) for `prefix` and every cached descendant —
+    /// the reach of a mutation that follows namespace, such as a clip set an
     /// ancestor introduced, or one whose exact composed path an arc's namespace
     /// mapping puts out of reach.
     //
     // TODO(perf): the paths are collected before the walk (a stamp needs `&mut`
-    // on the table the iterator borrows), so each is cloned and looked up again.
-    // The root prefix makes that the whole cache — every `expressionVariables`
-    // edit takes that path, since a value-time `${VAR}` names the root stack's
-    // every prim.
-    pub(super) fn restale_subtree(&mut self, prefix: &Path, keys: &BTreeSet<TargetMemoKey>) {
+    // on the table the iterator borrows), so each is cloned and looked up
+    // again. The root prefix makes that the whole cache — every
+    // `expressionVariables` edit takes that path, since a value-time `${VAR}`
+    // names the root stack's every prim.
+    pub(super) fn restale_subtree(&mut self, prefix: &Path, keys: &BTreeSet<TargetMemoKey>, children: bool) {
         let paths: Vec<Path> = self.entries.subtree(prefix).map(|(path, _)| path.clone()).collect();
         for path in paths {
-            self.restale(&path, keys);
+            self.restale(&path, keys, children);
         }
     }
 
@@ -402,38 +649,68 @@ impl IndexStore {
 
     /// Drops the entry at each of `paths`, retracting their dependency
     /// registrations together and recording each in the work set.
+    ///
+    /// Each prim dropped is walked alone for the instances it registers, for
+    /// the current owner ([`set_owner`](Self::set_owner)).
     pub(super) fn remove_all<'p>(&mut self, paths: impl IntoIterator<Item = &'p Path>) {
         let mut victims = Vec::new();
         for path in paths {
             if let Some(entry) = self.entries.remove(path) {
                 self.evict(path, &entry);
                 victims.push(path.clone());
+            } else if let Some(owner) = self.owner
+                && let Some(unsettled) = self.evicted.get_mut(path)
+            {
+                // Dropped again while it waits: the latest change owns it
+                // ([`Owner::over`]).
+                unsettled.owner = Some(owner.over(unsettled.owner));
             }
         }
-        self.deps.remove_all(&victims);
+        if let Some(owner) = self.owner.filter(|_| !self.quiet_removals) {
+            for victim in &victims {
+                self.queue_walk(victim.clone(), false, true, owner);
+            }
+        }
+        self.deps_mut().remove_all(&victims);
     }
 
     /// Drops each of `prefixes` and every namespace descendant, retracting the
     /// removed entries' dependencies together and recording each in the work
     /// set.
+    ///
+    /// Each prefix's subtree is walked for the instances it registers, for
+    /// the current owner ([`set_owner`](Self::set_owner)).
     pub(super) fn remove_subtrees<'p>(&mut self, prefixes: impl IntoIterator<Item = &'p Path>) {
         let mut victims = Vec::new();
         for prefix in prefixes {
-            // `Path::has_prefix("")` returns `true` for every absolute path, so a
-            // default-constructed `Path` would silently wipe the whole store without
-            // any layer-stack rebuild — almost certainly a caller bug. Catch it loudly
-            // in debug builds; the absolute root (`/`) is the legitimate "blow
-            // everything" prefix.
+            // `Path::has_prefix("")` returns `true` for every absolute path, so
+            // a default-constructed `Path` would silently wipe the whole store
+            // without any layer-stack rebuild — almost certainly a caller bug.
+            // Catch it loudly in debug builds; the absolute root (`/`) is the
+            // legitimate "blow everything" prefix.
             debug_assert!(
                 !prefix.is_empty(),
                 "remove_subtrees called with empty prefix — use Path::abs_root() to drop everything",
             );
+            // What waits in the work set beneath the prefix is the latest
+            // change's too, as a prim dropped again is.
+            if let Some(owner) = self.owner {
+                let waiting: Vec<Path> = self.evicted.subtree(prefix).map(|(path, _)| path.clone()).collect();
+                for path in waiting {
+                    if let Some(unsettled) = self.evicted.get_mut(&path) {
+                        unsettled.owner = Some(owner.over(unsettled.owner));
+                    }
+                }
+            }
             for (victim, entry) in self.entries.remove_subtree(prefix) {
                 self.evict(&victim, &entry);
                 victims.push(victim);
             }
+            if let Some(owner) = self.owner.filter(|_| !self.quiet_removals) {
+                self.queue_walk(prefix.clone(), true, true, owner);
+            }
         }
-        self.deps.remove_all(&victims);
+        self.deps_mut().remove_all(&victims);
     }
 
     /// Records `path`'s dropped `entry` in the work set with the stacks its
@@ -446,6 +723,7 @@ impl IndexStore {
             stacks: owned_stacks(&entry.index).into_iter().collect(),
             failure: None,
             retried: false,
+            owner: self.owner,
         };
         self.dropped_failures.extend(failed_assets(entry).map(str::to_owned));
         let held = self.evicted.insert(path.clone(), unsettled);
@@ -469,6 +747,9 @@ impl IndexStore {
     /// Whether the work set holds a prim to settle, or a retired prototype
     /// whose descendants' work to transfer.
     pub(super) fn has_work(&self) -> bool {
+        if !self.walks.is_empty() {
+            return true;
+        }
         !self.evicted.is_empty() || !self.retired.is_empty()
     }
 
@@ -482,12 +763,13 @@ impl IndexStore {
         self.ownership_lost = false;
     }
 
-    /// The paths whose entry recorded a [`MalformedLayer`](CompositionDiagnostic::MalformedLayer)
-    /// or [`UnresolvedLayer`](CompositionDiagnostic::UnresolvedLayer) build
-    /// error — an arc to an unreadable target that may now be readable, so
-    /// the index should be dropped and re-demanded. Such an index carries no
-    /// dependency on the failed target, so an ordinary layer-stack invalidation
-    /// misses it. Only a failure whose asset `failed` accepts counts.
+    /// The paths whose entry recorded a
+    /// [`MalformedLayer`](CompositionDiagnostic::MalformedLayer) or
+    /// [`UnresolvedLayer`](CompositionDiagnostic::UnresolvedLayer) build error
+    /// — an arc to an unreadable target that may now be readable, so the index
+    /// should be dropped and re-demanded. Such an index carries no dependency
+    /// on the failed target, so an ordinary layer-stack invalidation misses it.
+    /// Only a failure whose asset `failed` accepts counts.
     pub(super) fn paths_with_failed_layer(&self, failed: impl Fn(&str) -> bool) -> Vec<Path> {
         let failing = self
             .entries
@@ -496,39 +778,47 @@ impl IndexStore {
         failing.map(|(path, _)| path.clone()).collect()
     }
 
-    /// Spec-tier refresh (C++ `Pcp_RescanForSpecs`): for every cached index that
-    /// reads `(layer, path)` — the local prim and each dependent, found through
-    /// the reverse dependency map — recompute its `has_specs` flags in place from
-    /// live layer data, then partition it into `refreshed` (the flags were flipped
-    /// in place) or `rebuild` (the in-place refresh cannot make it current).
+    /// Spec-tier refresh (C++ `Pcp_RescanForSpecs`): for every cached index
+    /// that reads `(layer, path)` — the local prim and each dependent, found
+    /// through the reverse dependency map — recompute its `has_specs` flags in
+    /// place from live layer data, then partition it into
+    /// [`refreshed`](SpecRescan::refreshed) (the flags were flipped in place)
+    /// or [`rebuild`](SpecRescan::rebuild) (the in-place refresh cannot make it
+    /// current), recording what else it finds in `rescan`.
     ///
-    /// An index needs a rebuild when the local prim holds no contributing node at
-    /// the site (a prior "no spec here" result), or a dependent had *culled* the
-    /// site as an empty arc target that the spec now fills in, which must un-cull
-    /// and graft the target's subtree.
+    /// An index needs a rebuild when the local prim holds no contributing node
+    /// at the site (a prior "no spec here" result), or a dependent had *culled*
+    /// the site as an empty arc target that the spec now fills in, which must
+    /// un-cull and graft the target's subtree.
     ///
     /// The memoized spec stack is left stale: the refresh keeps each touched
-    /// node's fresh run in `refreshed`, and the caller splices them in once per
+    /// node's fresh run in `rescan`, and the caller splices them in once per
     /// index via [`splice_spec_stacks`](Self::splice_spec_stacks). An index
-    /// reached by several of one round's sites therefore scans each of its nodes
-    /// once, and rewrites its stack once.
-    ///
-    /// `rekeyed` collects every index in which a node an arc introduced gained
-    /// or lost its specs ([`SpecRefresh::arc_specs_changed`]), whichever
-    /// partition it landed in.
+    /// reached by several of one round's sites therefore scans each of its
+    /// nodes once, and rewrites its stack once.
     pub(super) fn refresh_specs(
         &mut self,
         graph: &LayerView<'_>,
         layer: LayerId,
         path: &Path,
-        refreshed: &mut sdf::PathMap<NodeRuns>,
-        rebuild: &mut sdf::PathSet,
-        rekeyed: &mut sdf::PathSet,
+        rescan: &mut SpecRescan,
     ) {
-        for prim in self.deps.exact_lookup(graph, layer, path) {
+        for prim in self.deps_mut().exact_lookup(graph, layer, path) {
+            // The prim at the site's own spelling is a dependent of it only
+            // where the site is a stage path (its layer in the root stack) or
+            // the prim's graph registers it.
+            if rescan.report {
+                let spelled = prim == *path
+                    && !rescan.in_root_stack(graph, layer)
+                    && !self.dependencies().registers(graph, layer, path, &prim);
+                match spelled {
+                    true => rescan.spelled.insert(prim.clone()),
+                    false => rescan.dependents.insert(prim.clone()),
+                };
+            }
             // An index this round already condemned recomposes from scratch,
             // flags included, so the rescan leaves it alone.
-            if rebuild.contains(&prim) {
+            if rescan.rebuild.contains(&prim) {
                 continue;
             }
             let Some(index) = self.entries.get_mut(&prim).map(|entry| &mut entry.index) else {
@@ -537,40 +827,54 @@ impl IndexStore {
             // Taken out so the refresh sees what earlier sites in this round
             // already scanned, and put back under the owned path. It goes back
             // even when no node was touched, since the entry is also what earns
-            // the index its revision stamp and its resync report.
-            let mut runs = refreshed.remove(&prim).unwrap_or_default();
-            let refresh = index.refresh_has_specs_at(layer, path, graph, &mut runs);
+            // the index its revision stamp and its report.
+            let mut runs = rescan.refreshed.remove(&prim).unwrap_or_default();
+            let was_empty = index.is_empty();
+            let refresh = index.refresh_has_specs_at(layer, path, graph.shared(), &mut runs);
+            // Several sites of one round may each flip it, so the set keeps
+            // the parity: whether the round as a whole moved it.
+            if index.is_empty() != was_empty && !rescan.appeared.remove(&prim) {
+                rescan.appeared.insert(prim.clone());
+            }
             if refresh.arc_specs_changed {
-                rekeyed.insert(prim.clone());
+                rescan.rekeyed.insert(prim.clone());
             }
             // The local prim is one of its own dependents (it reads its own
-            // site). Rebuild it when it carries no contributing node there; rebuild
-            // any index whose culled site the spec just filled in.
+            // site). Rebuild it when it carries no contributing node there;
+            // rebuild any index whose culled site the spec just filled in.
+            // TODO(perf): a prim merely spelled like the site holds there only
+            // inert nodes its graph does not register, and composes nothing
+            // from them; once inert nodes register their sites, a prim whose
+            // graph does not register the site could skip the rebuild.
             if refresh.needs_rebuild || (prim == *path && !refresh.contributing) {
-                rebuild.insert(prim);
+                rescan.rebuild.insert(prim);
             } else {
-                refreshed.insert(prim, runs);
+                rescan.refreshed.insert(prim, runs);
             }
         }
         // A prim reached only through an ancestor of the site holds no node for
         // the spec just added: the arc it would compose through was culled and
-        // erased in an ancestor's index, so the descendant never deepened a node
-        // to here. Rebuild it to pick the spec up (C++ `DidChangeSpecs` adding
-        // the prim to `didChangePrims`). A removed spec has no such prim to
-        // catch up.
+        // erased in an ancestor's index, so the descendant never deepened a
+        // node to here. Rebuild it to pick the spec up (C++ `DidChangeSpecs`
+        // adding the prim to `didChangePrims`). A removed spec has no such prim
+        // to catch up.
         if !graph.layer(layer).data().has_spec(path) {
             return;
         }
         for prim in self.translated_ancestor_dependents(graph, layer, path) {
-            if rebuild.contains(&prim) {
+            if rescan.report {
+                rescan.dependents.insert(prim.clone());
+            }
+            if rescan.rebuild.contains(&prim) {
                 continue;
             }
             let Some(entry) = self.entries.get(&prim) else {
+                rescan.uncached.insert(prim);
                 continue;
             };
             if entry.index.node_providing_spec(graph, layer, path).is_none() {
-                refreshed.remove(&prim);
-                rebuild.insert(prim);
+                rescan.refreshed.remove(&prim);
+                rescan.rebuild.insert(prim);
             }
         }
     }
@@ -578,9 +882,9 @@ impl IndexStore {
     /// Splices each index's refreshed node runs into its memoized spec stack —
     /// what [`refresh_specs`](Self::refresh_specs) collected this change round,
     /// one call per index however many sites reached it — and returns the paths
-    /// it consumed, for the caller's resync report. Every path here has a cached
-    /// entry: [`refresh_specs`](Self::refresh_specs) records only indices it
-    /// found, and the round's dropped set is disjoint from them.
+    /// it consumed, for the caller's resync report. Every path here has a
+    /// cached entry: [`refresh_specs`](Self::refresh_specs) records only
+    /// indices it found, and the round's dropped set is disjoint from them.
     pub(super) fn splice_spec_stacks(&mut self, graph: &LayerView<'_>, refreshed: sdf::PathMap<NodeRuns>) -> Vec<Path> {
         let mut touched = Vec::with_capacity(refreshed.len());
         for (path, runs) in refreshed {
@@ -588,24 +892,26 @@ impl IndexStore {
                 self.entries.contains_key(&path),
                 "a refreshed index left the cache before its stack was spliced",
             );
-            // Flipping `has_specs` changes what the prim composes, so the refresh
-            // is a mutation like any rebuild: stamp it once here, where the round
-            // reaches each affected index exactly once, rather than per site. The
-            // entry above is what earns the token, keeping the rule
-            // [`restale`](Self::restale) states: none is minted for nothing.
+            // Flipping `has_specs` changes what the prim composes, so the
+            // refresh is a mutation like any rebuild: stamp it once here, where
+            // the round reaches each affected index exactly once, rather than
+            // per site. The entry above is what earns the token, keeping the
+            // rule [`restale`](Self::restale) states: none is minted for
+            // nothing.
             let revision = self.mint_revision();
             if let Some(entry) = self.entries.get_mut(&path) {
                 entry.index.respec_nodes(runs);
                 entry.revision = revision;
-                // The splice is a memo nothing downstream can re-derive on read,
-                // so debug builds hold it against a full rebuild: this seam owns
-                // both halves of that contract, the runs the refresh accumulated
-                // and the index they were spliced into. Checked for every touched
-                // index, including one the round spliced nothing into, since a
-                // node the refresh should have matched and missed shows up only
-                // as a stack that stayed put.
+                entry.children = None;
+                // The splice is a memo nothing downstream can re-derive on
+                // read, so debug builds hold it against a full rebuild: this
+                // seam owns both halves of that contract, the runs the refresh
+                // accumulated and the index they were spliced into. Checked for
+                // every touched index, including one the round spliced nothing
+                // into, since a node the refresh should have matched and missed
+                // shows up only as a stack that stayed put.
                 debug_assert!(
-                    entry.index.spec_stack_matches_rebuild(graph),
+                    entry.index.spec_stack_matches_rebuild(graph.shared()),
                     "spliced spec stack diverged from a full rebuild at {path}",
                 );
             }
@@ -618,27 +924,12 @@ impl IndexStore {
     /// through a dependency on that site or on an ancestor of it, each named in
     /// the namespace of the prim it affects.
     ///
-    /// Folds in the layer-agnostic self-registrations, which is what keeps an
-    /// empty or cache-miss index findable when a spec is first authored at its
-    /// path on a layer its graph does not yet touch. Such a registration
-    /// observes exactly its own path, so what it contributes is the changed path
-    /// itself, whatever depth the registration sits at.
-    pub(super) fn lookup_with_ancestors(&self, graph: &LayerGraph, layer_id: LayerId, site_path: &Path) -> Vec<Path> {
-        let mut found = self.translated_sites(graph, layer_id, site_path, Ancestry::AtOrAbove);
-        if self.deps.has_path_ancestor(site_path) {
-            found.push(site_path.clone());
-        }
-        dedup_owned(found)
-    }
-
-    /// [`lookup_with_ancestors`](Self::lookup_with_ancestors) without the
-    /// layer-agnostic self-registrations.
-    ///
-    /// Those exist so a cached prim stays findable on every layer, including
-    /// ones its graph never touched, which is right for invalidation and wrong
-    /// for a report about one layer's site: a prim merely cached at `/Source`
-    /// would answer a question about `/Source` in a layer it does not read.
-    pub(super) fn graph_ancestor_lookup(&self, graph: &LayerGraph, layer_id: LayerId, site_path: &Path) -> Vec<Path> {
+    /// Only the composition graph's registrations answer: a prim merely
+    /// cached at `/Source` registers itself on every layer, so that it stays
+    /// findable when a spec is first authored at its path, and would
+    /// otherwise answer a question about `/Source` in a layer it does not
+    /// read.
+    pub(super) fn graph_ancestor_lookup(&self, graph: &GraphState, layer_id: LayerId, site_path: &Path) -> Vec<Path> {
         dedup_owned(self.translated_sites(graph, layer_id, site_path, Ancestry::AtOrAbove))
     }
 
@@ -649,7 +940,7 @@ impl IndexStore {
     /// whose dependents read the change at their own path.
     pub(super) fn translated_ancestor_dependents(
         &self,
-        graph: &LayerGraph,
+        graph: &GraphState,
         layer_id: LayerId,
         site_path: &Path,
     ) -> Vec<Path> {
@@ -665,13 +956,13 @@ impl IndexStore {
     /// One dependent can be reached through several of its own nodes — two
     /// references to the same prim — and each names its own composed path, so
     /// this yields a path per node rather than one per dependent.
-    fn translated_sites(&self, graph: &LayerGraph, layer_id: LayerId, site_path: &Path, reach: Ancestry) -> Vec<Path> {
+    fn translated_sites(&self, graph: &GraphState, layer_id: LayerId, site_path: &Path, reach: Ancestry) -> Vec<Path> {
         let mut out = Vec::new();
-        // One scratch buffer for the whole walk: a site typically names a single
-        // node, and a fresh vector per pair would be the round's only allocation
-        // that scales with the number of dependents.
+        // One scratch buffer for the whole walk: a site typically names a
+        // single node, and a fresh vector per pair would be the round's only
+        // allocation that scales with the number of dependents.
         let mut nodes = Vec::new();
-        for (site, dep) in self.deps.ancestor_sites(graph, layer_id, site_path) {
+        for (site, dep) in self.dependencies().ancestor_sites(graph, layer_id, site_path) {
             if reach == Ancestry::StrictlyAbove && site == site_path {
                 continue;
             }
@@ -703,17 +994,31 @@ impl IndexStore {
         out
     }
 
-    /// The [`TargetMemo`] resolved for `prim`'s property at `key`, or `None` on a
-    /// miss. See [`PrimEntry::resolved_targets`].
+    /// The [`TargetMemo`] resolved for `prim`'s property at `key`, or `None` on
+    /// a miss. See [`PrimEntry::resolved_targets`].
     pub(super) fn target_memo(&self, prim: &Path, key: &TargetMemoKey) -> Option<&TargetMemo> {
         self.entries.get(prim).and_then(|entry| entry.resolved_targets.get(key))
     }
 
-    /// Memoizes a [`TargetMemo`] for `prim`'s property at `key`. No-op when `prim`
-    /// has no cached entry (its index was dropped mid-resolution).
+    /// Memoizes a [`TargetMemo`] for `prim`'s property at `key`. No-op when
+    /// `prim` has no cached entry (its index was dropped mid-resolution).
     pub(super) fn set_target_memo(&mut self, prim: &Path, key: TargetMemoKey, memo: TargetMemo) {
         if let Some(entry) = self.entries.get_mut(prim) {
             entry.resolved_targets.insert(key, memo);
+        }
+    }
+
+    /// The child names memoized for the cached entry at `prim`
+    /// ([`PrimEntry::children`]), or `None` when none are.
+    pub(super) fn child_names(&self, prim: &Path) -> Option<&[tf::Token]> {
+        self.entries.get(prim)?.children.as_deref()
+    }
+
+    /// Memoizes `names` as the child names of the cached entry at `prim`
+    /// ([`PrimEntry::children`]). No-op when `prim` has no cached entry.
+    pub(super) fn set_child_names(&mut self, prim: &Path, names: Box<[tf::Token]>) {
+        if let Some(entry) = self.entries.get_mut(prim) {
+            entry.children = Some(names);
         }
     }
 
@@ -721,7 +1026,7 @@ impl IndexStore {
     /// once per entry revision ([`PrimEntry::instanceable`]). A path with no
     /// cached entry answers `false`, as the empty stand-in index
     /// [`cached`](Self::cached) returns would.
-    pub(super) fn instanceable(&mut self, graph: &LayerView<'_>, prim: &Path) -> Result<bool, QueryError> {
+    pub(super) fn instanceable(&mut self, layers: LayerRead<'_>, prim: &Path) -> Result<bool, QueryError> {
         let Some(entry) = self.entries.get_mut(prim) else {
             return Ok(false);
         };
@@ -730,7 +1035,7 @@ impl IndexStore {
         {
             return Ok(instanceable);
         }
-        let instanceable = entry.index.is_instanceable(graph, prim.prim_element_count() as u16)?;
+        let instanceable = entry.index.is_instanceable(layers, prim.prim_element_count() as u16)?;
         entry.instanceable = Some((entry.revision, instanceable));
         Ok(instanceable)
     }
@@ -791,9 +1096,10 @@ impl IndexStore {
     }
 
     /// Drops the entry at `path` again when it recorded a failed target,
-    /// handing its failed assets to [`take_dropped_failures`](Self::take_dropped_failures):
-    /// a prim settling composes again what it names, so it tries those
-    /// targets once more. Returns whether it dropped the entry.
+    /// handing its failed assets to
+    /// [`take_dropped_failures`](Self::take_dropped_failures): a prim settling
+    /// composes again what it names, so it tries those targets once more.
+    /// Returns whether it dropped the entry.
     pub(super) fn retry_failed(&mut self, path: &Path) -> bool {
         if !self
             .entries
@@ -850,7 +1156,7 @@ impl IndexStore {
     /// work-set paths that left.
     pub(super) fn retire(&mut self, path: &Path) -> Vec<Path> {
         if let Some(entry) = self.entries.remove(path) {
-            self.deps.remove_all(slice::from_ref(path));
+            self.deps_mut().remove_all(slice::from_ref(path));
             self.release_stacks(owned_stacks(&entry.index));
         }
         let retired = self.evicted.remove_subtree(path);
@@ -866,8 +1172,12 @@ impl IndexStore {
     /// A record whose root the work set holds a record for already joins it,
     /// its instances added: an instance can take a retired root back, and
     /// the prototype be retired again before settlement places the first.
+    ///
+    /// A record without an owner takes the current one
+    /// ([`set_owner`](Self::set_owner)), and a merged record the newer.
     pub(super) fn retire_prototypes(&mut self, records: impl IntoIterator<Item = RetiredPrototype>) {
-        for record in records {
+        for mut record in records {
+            record.owner = record.owner.or(self.owner);
             if let Some(&at) = self.retired_at.get(&record.root) {
                 let merged = &mut self.retired[at];
                 let mut known: sdf::PathSet = merged.instances.iter().cloned().collect();
@@ -880,6 +1190,7 @@ impl IndexStore {
                 // Instances no round has tried yet make the merged record
                 // worth trying again.
                 merged.failed_in = merged.failed_in.min(record.failed_in);
+                merged.owner = merged.owner.max(record.owner);
                 continue;
             }
             self.retired_at.insert(record.root.clone(), self.retired.len());
@@ -928,6 +1239,7 @@ impl IndexStore {
                     if held.failure.is_none() {
                         held.failure.clone_from(&unsettled.failure);
                     }
+                    held.owner = held.owner.max(unsettled.owner);
                 } else {
                     let stacks = added.into_boxed_slice();
                     let failure = unsettled.failure.clone();
@@ -938,6 +1250,7 @@ impl IndexStore {
                             stacks,
                             failure,
                             retried,
+                            owner: unsettled.owner,
                         },
                     );
                 }
@@ -954,6 +1267,250 @@ impl IndexStore {
             left.clear();
         }
         left
+    }
+}
+
+/// Who settlement work is reported for, and the walk work: the ownership
+/// side of the work set.
+impl IndexStore {
+    /// Sets the owner the work queued from here on is recorded for, `None`
+    /// while no one is told of it, and returns the previous one.
+    pub(super) fn set_owner(&mut self, owner: Option<Owner>) -> Option<Owner> {
+        mem::replace(&mut self.owner, owner)
+    }
+
+    /// Sets whether a removal queues its paths to walk, and returns whether
+    /// it did.
+    pub(super) fn set_walking(&mut self, walking: bool) -> bool {
+        !mem::replace(&mut self.quiet_removals, !walking)
+    }
+
+    /// The owner work is recorded for now ([`set_owner`](Self::set_owner)).
+    pub(super) fn owner(&self) -> Option<Owner> {
+        self.owner
+    }
+
+    /// The owner the work-set prim at `path` settles for.
+    pub(super) fn owner_at(&self, path: &Path) -> Option<Owner> {
+        self.evicted.get(path).and_then(|unsettled| unsettled.owner)
+    }
+
+    /// Sets whether walk work is queued, dropping what is queued when not.
+    pub(super) fn set_complete(&mut self, complete: bool) {
+        self.complete = complete;
+        if !complete {
+            self.walks.clear();
+        }
+    }
+
+    /// Queues `path` to walk for the instances it registers, for `owner`:
+    /// its subtree when `below`, the prim alone otherwise; `change` when an
+    /// invalidation or a resync queued it. A path queued already merges
+    /// each part, the prim's and its descendants', on its own
+    /// ([`Walk::merge`]), and is tried again whatever round it failed in.
+    /// Nothing is queued unless [`set_complete`](Self::set_complete) is on.
+    pub(super) fn queue_walk(&mut self, path: Path, below: bool, change: bool, owner: Owner) {
+        if !self.complete {
+            return;
+        }
+        let walk = Walk { change, owner };
+        let item = WalkItem {
+            here: walk,
+            below: below.then_some(walk),
+            failed_in: None,
+        };
+        self.put_walk(path, item);
+    }
+
+    /// Queues the namespace of `root`, a prototype root just registered,
+    /// for `owner`, complete or not: walked for the instances it holds
+    /// while [`set_complete`](Self::set_complete) is on, and otherwise kept
+    /// unwalked, as the claim that credits what settles in it to `owner`
+    /// ([`claim`](Self::claim)) until the operation ends
+    /// ([`end_claims`](Self::end_claims)).
+    pub(super) fn queue_namespace(&mut self, root: Path, owner: Owner) {
+        let walk = Walk { change: false, owner };
+        let item = WalkItem {
+            here: walk,
+            below: Some(walk),
+            failed_in: None,
+        };
+        self.put_walk(root, item);
+    }
+
+    /// Whether the walk work is walked ([`set_complete`](Self::set_complete)).
+    pub(super) fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Drops the namespaces kept unwalked
+    /// ([`queue_namespace`](Self::queue_namespace)): the outermost operation
+    /// ended, and what settles in them later is credited as it settles.
+    pub(super) fn end_claims(&mut self) {
+        if !self.complete {
+            self.walks.clear();
+        }
+    }
+
+    /// Merges `item` into the walk work at `path`, whose round of failure
+    /// becomes `item`'s.
+    fn put_walk(&mut self, path: Path, item: WalkItem) {
+        match self.walks.get_mut(&path) {
+            Some(held) => {
+                held.here = held.here.merge(item.here);
+                held.below = match (held.below, item.below) {
+                    (Some(held), Some(walk)) => Some(held.merge(walk)),
+                    (held, walk) => held.or(walk),
+                };
+                held.failed_in = item.failed_in;
+            }
+            None => {
+                self.walks.insert(path, item);
+            }
+        }
+    }
+
+    /// The walk work's paths, parents before children, less those whose
+    /// walk failed in the current round.
+    pub(super) fn walk_work(&self) -> Vec<Path> {
+        self.walks
+            .subtree(&Path::abs_root())
+            .filter(|(_, item)| item.failed_in != Some(self.round))
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// Takes the walk queued at `path` out, for settlement to take its step.
+    pub(super) fn take_walk(&mut self, path: &Path) -> Option<WalkItem> {
+        self.walks.remove(path)
+    }
+
+    /// Puts `item` back at `path`, a walk settlement could not finish:
+    /// failed in the current round when `failed`.
+    pub(super) fn return_walk(&mut self, path: Path, mut item: WalkItem, failed: bool) {
+        if failed {
+            item.failed_in = Some(self.round);
+        }
+        self.put_walk(path, item);
+    }
+
+    /// The owner of the outstanding work that covers the instance at each
+    /// of `paths`, when some does, for the instance's registration to be
+    /// credited to. Any other owner outranks a least one
+    /// ([`Owner::least`]), then the change that touched the prim outranks a
+    /// walk that only reaches it, then the deepest covering path, then the
+    /// newest owner. A retired record listing the instance, a dropped prim
+    /// at or above it, and a walk an invalidation queued are changes; a
+    /// walk of a parent's children or of a namespace is not. A walk of a
+    /// prim alone covers its own path only.
+    pub(super) fn claim(&self, paths: &[&Path]) -> Option<Owner> {
+        let mut best: Option<(bool, bool, usize, Owner)> = None;
+        let mut offer = |change: bool, depth: usize, owner: Owner| {
+            let key = (owner.ranked, change, depth, owner);
+            if best.is_none_or(|held| key > held) {
+                best = Some(key);
+            }
+        };
+        for &path in paths {
+            for record in &self.retired {
+                if let Some(owner) = record.owner
+                    && record.instances.contains(path)
+                {
+                    offer(true, path.prim_element_count(), owner);
+                }
+            }
+            for (at, unsettled) in self.evicted.ancestors(path) {
+                if let Some(owner) = unsettled.owner {
+                    offer(true, at.prim_element_count(), owner);
+                }
+            }
+            for (at, item) in self.walks.ancestors(path) {
+                let walk = if at == path { Some(item.here) } else { item.below };
+                if let Some(walk) = walk {
+                    offer(walk.change, at.prim_element_count(), walk.owner);
+                }
+            }
+        }
+        best.map(|(_, _, _, owner)| owner)
+    }
+
+    /// Whether any work the work set holds settles for `owner`.
+    // TODO(perf): this and `reown` scan the whole work set, once for each scope
+    // that closes, every outer read's included, so N reads that each leave a
+    // root's walk queued cost O(N^2) before the walks run. A count of the units
+    // each owner holds would answer this at once, and an index by owner would
+    // let `reown` visit only that owner's units.
+    pub(super) fn has_work_of(&self, owner: Owner) -> bool {
+        self.evicted.iter().any(|(_, unsettled)| unsettled.owner == Some(owner))
+            || self.retired.iter().any(|record| record.owner == Some(owner))
+            || self
+                .walks
+                .iter()
+                .any(|(_, item)| item.owners().any(|held| held == owner))
+    }
+
+    /// Hands every unit of work `from` owns to `to`.
+    pub(super) fn reown(&mut self, from: Owner, to: Owner) {
+        self.reown_structural(from, to);
+        for (_, item) in self.walks.iter_mut() {
+            for walk in iter::once(&mut item.here).chain(item.below.as_mut()) {
+                if walk.owner == from {
+                    walk.owner = to;
+                }
+            }
+        }
+    }
+
+    /// Hands the structural work `from` owns to `to`: its evicted prims and
+    /// retired prototypes. Its walks stay its own.
+    pub(super) fn reown_structural(&mut self, from: Owner, to: Owner) {
+        for (_, unsettled) in self.evicted.iter_mut() {
+            if unsettled.owner == Some(from) {
+                unsettled.owner = Some(to);
+            }
+        }
+        for record in &mut self.retired {
+            if record.owner == Some(from) {
+                record.owner = Some(to);
+            }
+        }
+    }
+
+    /// Drops the walks `owner` queued: notification work, which composes
+    /// nothing the population depends on.
+    pub(super) fn discard_walks(&mut self, owner: Owner) {
+        let owned: Vec<Path> = self
+            .walks
+            .iter()
+            .filter(|(_, item)| item.owners().any(|held| held == owner))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in owned {
+            let Some(mut item) = self.walks.remove(&path) else {
+                continue;
+            };
+            item.below = item.below.filter(|walk| walk.owner != owner);
+            if item.here.owner == owner {
+                // The descendants' walk takes the prim's step too.
+                let Some(below) = item.below else {
+                    continue;
+                };
+                item.here = below;
+            }
+            self.walks.insert(path, item);
+        }
+    }
+
+    /// Forgets who every unit of work settles for, and drops every walk:
+    /// no one is told of what they register.
+    pub(super) fn forget_owners(&mut self) {
+        self.walks.clear();
+        for (_, unsettled) in self.evicted.iter_mut() {
+            unsettled.owner = None;
+        }
+        for record in &mut self.retired {
+            record.owner = None;
+        }
     }
 }
 
@@ -1003,6 +1560,8 @@ fn failed_assets(entry: &PrimEntry) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::pcp::LayerGraph;
+    use crate::pcp::prim_indexer::ExprVarDeps;
 
     use crate::pcp::layer_graph::ExternalStack;
     use crate::pcp::mapping::MapFunction;
@@ -1032,14 +1591,9 @@ pub(crate) mod tests {
 
     /// Registers `index` at `path` so the lookups can join it back.
     fn register(store: &mut IndexStore, g: &LayerGraph, path: &Path, index: PrimIndex) {
-        store.insert(
-            g,
-            path,
-            index,
-            CompositionContext::default(),
-            Diagnostics::default(),
-            ExprVarDeps::default(),
-        );
+        let registration = Registration::of(path, &index, g, ExprVarDeps::default());
+        let prim = Cacheable::new(index, Diagnostics::default(), Diagnostics::default());
+        store.insert(path, prim, CompositionContext::default(), registration);
     }
 
     /// A one-layer graph plus a store holding a single index at `/Ref`, whose
@@ -1070,13 +1624,13 @@ pub(crate) mod tests {
         register(&mut store, &g, &prim, PrimIndex::default());
         store.seed_instanceable(&prim, true);
         assert!(
-            store.instanceable(&g.read_view(), &prim)?,
+            store.instanceable(g.read_view().shared(), &prim)?,
             "the recorded answer is read"
         );
 
-        store.restale(&prim, &BTreeSet::new());
+        store.restale(&prim, &BTreeSet::new(), false);
         assert!(
-            !store.instanceable(&g.read_view(), &prim)?,
+            !store.instanceable(g.read_view().shared(), &prim)?,
             "a new revision answers afresh"
         );
         Ok(())
@@ -1087,9 +1641,9 @@ pub(crate) mod tests {
         MapFunction::from_pair_identity(p(source), p(target))
     }
 
-    /// The strict-ancestor lookup translates a change *below* an arc's site onto
-    /// the dependent's namespace, and reports nothing for the site itself —
-    /// which `exact_lookup` covers, at the dependent's own path.
+    /// The strict-ancestor lookup translates a change *below* an arc's site
+    /// onto the dependent's namespace, and reports nothing for the site itself
+    /// — which `exact_lookup` covers, at the dependent's own path.
     #[test]
     fn strict_ancestor_translates() {
         let (g, l0, store) = ref_reading_source([renaming("/Source", "/Ref")]);
@@ -1109,8 +1663,8 @@ pub(crate) mod tests {
     /// nodes translating to one place collapse to a single entry.
     ///
     /// Deliberately not an ordering test: `push_node` appends each handle to
-    /// both the arena and the strength order, so a synthetic index built with it
-    /// alone cannot tell the two apart. See `translation_follows_strength`.
+    /// both the arena and the strength order, so a synthetic index built with
+    /// it alone cannot tell the two apart. See `translation_follows_strength`.
     #[test]
     fn translation_expands_dedups() {
         let (g, l0, store) = ref_reading_source(["/A", "/B", "/A"].map(|target| renaming("/Source", target)));
@@ -1179,30 +1733,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The layer-agnostic self-registration contributes the *changed* path, not
-    /// the ancestor path it was registered at, and only the invalidation lookup
-    /// folds it in.
-    #[test]
-    fn self_path_translates() {
-        let g = graph(1);
-        let l0 = g.all_ids()[0];
-        let own = p("/Foo");
-        let mut index = PrimIndex::default();
-        index.push_node(node(&g, l0, &own, MapFunction::identity()));
-        let mut store = IndexStore::default();
-        register(&mut store, &g, &own, index);
-
-        let changed = p("/Foo/Child");
-        assert_eq!(
-            store.lookup_with_ancestors(&g, l0, &changed),
-            vec![changed.clone()],
-            "the self-registration answers with the changed path itself"
-        );
-    }
-
-    /// `lookup_with_ancestors` folds the layer-agnostic self-registration in;
-    /// `graph_ancestor_lookup` leaves it out while still returning the genuine
-    /// graph readers of that site.
+    /// `graph_ancestor_lookup` leaves the layer-agnostic self-registration out
+    /// while still returning the genuine graph readers of that site.
     #[test]
     fn graph_lookup_skips_self() {
         let g = graph(2);
@@ -1221,12 +1753,9 @@ pub(crate) mod tests {
         reader.push_node(node(&g, l1, &site, renaming("/Source", "/User")));
         register(&mut store, &g, &user, reader);
 
-        assert_eq!(store.graph_ancestor_lookup(&g, l1, &site), vec![user.clone()]);
-        assert!(
-            store.lookup_with_ancestors(&g, l1, &site).contains(&site),
-            "the invalidation lookup does fold the self-registration in"
-        );
+        assert_eq!(store.graph_ancestor_lookup(&g, l1, &site), vec![user]);
     }
+
     /// The paths `store`'s work set holds, parents before children.
     pub(crate) fn evicted(store: &IndexStore) -> Vec<String> {
         let evicted = store.evicted.subtree(&Path::abs_root());
@@ -1256,6 +1785,29 @@ pub(crate) mod tests {
         assert!(!store.stack_owners.contains_key(&stack));
         assert!(store.ownership_lost(), "the release schedules a sweep");
     }
+
+    /// A prim dropped again while it waits goes to the latest change's
+    /// owner, unless a least owner's change reaches a ranked owner's work.
+    #[test]
+    fn redrop_keeps_ranked() {
+        let g = graph(1);
+        let mut store = IndexStore::default();
+        for path in ["/A", "/B"] {
+            register(&mut store, &g, &p(path), PrimIndex::default());
+        }
+        store.set_owner(Some(Owner::new(3)));
+        store.remove_all([&p("/A")]);
+        store.remove_subtrees([&p("/B")]);
+        store.set_owner(Some(Owner::least(4)));
+        store.remove_all([&p("/A")]);
+        store.remove_subtrees([&p("/B")]);
+        assert_eq!(store.owner_at(&p("/A")), Some(Owner::new(3)));
+        assert_eq!(store.owner_at(&p("/B")), Some(Owner::new(3)));
+        store.set_owner(Some(Owner::new(5)));
+        store.remove_all([&p("/A")]);
+        assert_eq!(store.owner_at(&p("/A")), Some(Owner::new(5)));
+    }
+
     /// Transferred work owns its stacks once per copy, a copy merging into a
     /// held entry owns each stack once, and work with no target leaves.
     #[test]
@@ -1303,6 +1855,7 @@ pub(crate) mod tests {
             root: p("/__Prototype_1"),
             instances: instances.iter().map(|instance| p(instance)).collect(),
             failed_in,
+            owner: None,
         };
         let mut store = IndexStore::default();
         store.retire_prototypes([record(&["/A", "/B"], None), record(&["/B", "/C"], Some(2))]);
@@ -1310,5 +1863,58 @@ pub(crate) mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].instances, [p("/A"), p("/B"), p("/C")]);
         assert_eq!(records[0].failed_in, None, "the new instances are tried again");
+    }
+
+    /// A walk of a prim alone, queued where a walk of its subtree waits,
+    /// takes the prim and leaves the descendants to the subtree's owner.
+    #[test]
+    fn prim_walk_keeps_descent() {
+        let mut store = IndexStore::default();
+        store.set_complete(true);
+        let (subtree, prim) = (Owner::new(3), Owner::new(4));
+        store.queue_walk(p("/A"), true, true, subtree);
+        store.queue_walk(p("/A"), false, true, prim);
+        assert_eq!(store.claim(&[&p("/A")]), Some(prim));
+        assert_eq!(store.claim(&[&p("/A/B")]), Some(subtree));
+        assert!(store.has_work_of(subtree) && store.has_work_of(prim));
+    }
+
+    /// The least owner's walk of a deeper path ranks below another owner's
+    /// walk of an ancestor.
+    #[test]
+    fn least_owner_ranks_last() {
+        let mut store = IndexStore::default();
+        store.set_complete(true);
+        store.queue_walk(p("/A"), true, true, Owner::new(3));
+        store.queue_walk(p("/A/B"), true, true, Owner::LEAST);
+        assert_eq!(store.claim(&[&p("/A/B/C")]), Some(Owner::new(3)));
+        assert_eq!(store.claim(&[&p("/D")]), None);
+        // A least owner's deeper change loses to a walk of another owner
+        // that only reaches the prim, a least owner handed out later too.
+        store.queue_namespace(p("/E"), Owner::new(3));
+        store.queue_walk(p("/E/F"), true, true, Owner::LEAST);
+        store.queue_walk(p("/E/F/G"), true, true, Owner::least(5));
+        assert_eq!(store.claim(&[&p("/E/F/G/H")]), Some(Owner::new(3)));
+        // Between least owners, the deeper change wins.
+        store.queue_walk(p("/I"), true, true, Owner::LEAST);
+        store.queue_walk(p("/I/J"), true, true, Owner::least(5));
+        assert_eq!(store.claim(&[&p("/I/J/K")]), Some(Owner::least(5)));
+        // Queued at one path, a least owner's change keeps no walk of another
+        // owner's from the path, in either order.
+        store.queue_namespace(p("/L"), Owner::new(3));
+        store.queue_walk(p("/L"), true, true, Owner::least(6));
+        store.queue_walk(p("/M"), true, true, Owner::least(6));
+        store.queue_namespace(p("/M"), Owner::new(3));
+        for path in ["/L/N", "/M/N"] {
+            assert_eq!(store.claim(&[&p(path)]), Some(Owner::new(3)));
+        }
+    }
+
+    /// No walk is queued unless complete notices are asked for.
+    #[test]
+    fn walks_need_complete() {
+        let mut store = IndexStore::default();
+        store.queue_walk(p("/A"), true, true, Owner::new(3));
+        assert!(store.walk_work().is_empty());
     }
 }

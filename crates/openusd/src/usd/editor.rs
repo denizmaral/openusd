@@ -4,8 +4,11 @@
 //! [`NamespaceEditor`] renames, reparents, and deletes prims and properties on
 //! a composed [`Stage`], fixing up everything that points at the moved or
 //! deleted objects — relationship targets, attribute connections, and internal
-//! references / inherits / specializes — and authoring relocates when an
-//! object's opinions arrive across a reference or payload arc.
+//! references / inherits / specializes — and authoring relocates when a
+//! prim's opinions arrive across a reference or payload arc. A relocate moves
+//! prims alone, so a property with an opinion across an arc below the edit
+//! target is refused
+//! ([`PropertyAcrossArc`](NamespaceEditError::PropertyAcrossArc)).
 //!
 //! Unlike C++, which applies one edit at a time, edits batch: each staging call
 //! appends to an ordered queue and [`apply`](NamespaceEditor::apply) commits the
@@ -39,9 +42,12 @@
 //! silently merging.
 //!
 //! In both shapes the structural move is [`copy_spec_within`](crate::sdf::copy_spec_within)
-//! plus [`Layer::remove_spec`](crate::sdf::Layer::remove_spec). A rename then
-//! returns the new name to the old one's place in the owner's child list. The
-//! fixup remaps embedded paths in place through
+//! plus [`LayerEdit::remove_spec`](crate::sdf::LayerEdit::remove_spec). A rename then
+//! returns the new name to the old one's place in the owner's child list. A
+//! reparent removes the ancestors of its source it leaves as inert `over`s in
+//! each layer it moved the source out of, as C++ applies each reparent under
+//! `SdfCleanupEnabler`, so a later edit in the batch finds no spec there to
+//! move or delete. The fixup remaps embedded paths in place through
 //! [`Value::filter_map_paths`](crate::vt::Value::filter_map_paths), preserving
 //! list-op structure rather than flattening opinions. The local-stack fixup
 //! remaps in stage namespace; the mapped fixup lifts each path to stage
@@ -172,6 +178,13 @@ pub enum NamespaceEditError {
     #[error("the edit at {0} would need a relocate the current edit target cannot author")]
     RequiresRelocate(sdf::Path),
 
+    /// A property edit would leave opinions that arrive across a composition
+    /// arc below the edit target, which only a relocate could move, and
+    /// relocates move prims alone. C++ refuses the same edits on the root
+    /// layer stack, the one target it edits.
+    #[error("the property at {0} composes opinions across a composition arc, which relocates cannot move")]
+    PropertyAcrossArc(sdf::Path),
+
     /// A composed-stage query needed to validate or apply an edit failed.
     #[error(transparent)]
     Composition(pcp::QueryError),
@@ -298,7 +311,7 @@ impl NamespaceEditor {
 
     /// Apply every staged edit to the stage's local layer stack, fixing up
     /// targets / connections / internal references and authoring relocates for
-    /// objects composed across an arc. On success the edit queue is cleared.
+    /// prims composed across an arc. On success the edit queue is cleared.
     /// Mirrors C++ `ApplyEdits`.
     ///
     /// The whole batch is atomic: the edits stage into every affected layer's
@@ -313,14 +326,11 @@ impl NamespaceEditor {
     ///
     /// When the batch touches more than one layer, the single
     /// [`CommittedChange`](super::CommittedChange) delivered to
-    /// [`after_commit`](super::StageSink::after_commit) merges the per-layer
-    /// change records and attributes them to the strongest edited layer.
-    /// Composed-path reporting is exact, but a sink that reads the merged change
-    /// list — notably [`ReplayStage`](super::ReplayStage) — cannot recover which
-    /// layer each record landed in, so forward-diff replication of a multi-layer
-    /// namespace edit is not supported yet. (An [`UndoStage`](super::UndoStage)
-    /// captures per layer at [`before_commit`](super::StageSink::before_commit),
-    /// so it is unaffected.)
+    /// [`after_commit`](super::StageSink::after_commit) carries each layer's
+    /// change record ([`layer_changes`](super::CommittedChange::layer_changes)),
+    /// so a [`ReplayStage`](super::ReplayStage) records one forward diff per
+    /// edited layer and an [`UndoStage`](super::UndoStage) one inverse per
+    /// layer.
     pub fn apply(&mut self) -> Result<(), NamespaceEditError> {
         self.execute(true)?;
         self.edits.clear();
@@ -514,6 +524,9 @@ impl NamespaceEditor {
         for (i, edit) in self.edits.iter().enumerate() {
             validate_edit_shape(edit)?;
             let earlier = &self.edits[..i];
+            if projection.property_across_arc(edit.source(), earlier)? {
+                return Err(NamespaceEditError::PropertyAcrossArc(edit.source().clone()));
+            }
             let entry = match edit {
                 NamespaceEdit::Move { src, dst, .. } => {
                     let occupied = projection.occupied(dst, earlier)?;
@@ -591,6 +604,8 @@ impl NamespaceEditor {
         let projection = NamespaceProjection::new(&self.stage);
         let mut relocates = RelocateStackPlan::new(&stack_layer_ids, &seeds, layer_id);
         let mut per_edit: Vec<MappedEdit> = Vec::with_capacity(self.edits.len());
+        // The edits planned so far, in the target's namespace.
+        let mut mapped_earlier: Vec<NamespaceEdit> = Vec::with_capacity(self.edits.len());
         // TODO(perf): like `plan_local_stack`, each edit rebuilds the composed
         // index for its source prim (`target_facts` clones the cached index) and
         // replays the growing `earlier` prefix, making the projection work
@@ -601,7 +616,7 @@ impl NamespaceEditor {
             let stage_src = edit.source().clone();
             let src = map(&stage_src)?;
             let composed = self.stage.has_spec(&stage_src)?;
-            let facts = projection.target_facts(&stage_src, earlier, stack_id, &target)?;
+            let facts = projection.target_facts(&stage_src, earlier, &mapped_earlier, stack_id, &target)?;
             // A contributor in a layer stack the target does not own survives a
             // direct edit and cannot be relocated from the target's stack.
             if facts.outside {
@@ -612,21 +627,34 @@ impl NamespaceEditor {
             if facts.masks {
                 return Err(NamespaceEditError::UnrepresentableRelocateBatch(stage_src));
             }
-            // Only a prim arriving across an arc below the target needs (and can
+            if facts.property_below {
+                return Err(NamespaceEditError::PropertyAcrossArc(stage_src));
+            }
+            // A prim arriving across an arc below the target needs (and can
             // carry) a relocate; a property is moved or deleted directly.
-            let relocated = facts.below_target && !stage_src.is_property();
-            let (dst, occupied) = match edit {
-                NamespaceEdit::Move { dst, .. } => {
+            let relocated = facts.below_target;
+            let (dst, occupied, mapped) = match edit {
+                NamespaceEdit::Move { dst, kind, .. } => {
                     let mapped_dst = map(dst)?;
                     let occupied = projection.occupied(dst, earlier)?;
                     relocates.record_move(&src, &mapped_dst, relocated)?;
-                    (Some(mapped_dst), occupied)
+                    let mapped = NamespaceEdit::Move {
+                        src: src.clone(),
+                        dst: mapped_dst.clone(),
+                        kind: *kind,
+                    };
+                    (Some(mapped_dst), occupied, mapped)
                 }
-                NamespaceEdit::Delete { .. } => {
+                NamespaceEdit::Delete { kind, .. } => {
                     relocates.record_delete(&src, relocated)?;
-                    (None, false)
+                    let mapped = NamespaceEdit::Delete {
+                        path: src.clone(),
+                        kind: *kind,
+                    };
+                    (None, false, mapped)
                 }
             };
+            mapped_earlier.push(mapped);
             per_edit.push(MappedEdit {
                 stage_src,
                 src,
@@ -912,12 +940,123 @@ impl<'a> NamespaceProjection<'a> {
         Ok((facts.realized, facts.masks))
     }
 
+    /// Whether the property at `path`, after the `earlier` edits, composes an
+    /// opinion from a node below the local stack's root node. False for a prim.
+    fn property_across_arc(&self, path: &sdf::Path, earlier: &[NamespaceEdit]) -> Result<bool, NamespaceEditError> {
+        if !path.is_property() {
+            return Ok(false);
+        }
+        // The arcs are those of the prim holding the property now, which an
+        // earlier edit may have moved the property onto.
+        let Some(prim) = projected_origin(&path.prim_path(), earlier) else {
+            return Ok(false);
+        };
+        let index = Prim::new(self.stage, prim).prim_index().graph_composed()?;
+        let Some(root) = index.local_root() else {
+            return Ok(false);
+        };
+        Ok(self.property_sites(&index, root, path, earlier)?.below)
+    }
+
+    /// Where the nodes of `index` other than `top` hold a spec for a property
+    /// named as `property` is, in any layer of their stack (C++
+    /// `_ProcessPropEditRequiresRelocates`, which asks it of the nodes below the
+    /// edit target's node).
+    ///
+    /// `top` is the node the batch writes at, and `earlier` the batch's edits so
+    /// far in the namespace of its layer stack. `index` is the one built before
+    /// the batch, so a layer of that stack is read as those edits leave it:
+    /// a node's site sits where they moved it, and holds the property they
+    /// left there. That covers an internal reference or a local class an
+    /// earlier edit renamed or deleted, or whose property it moved or deleted.
+    // TODO: a site that held no spec before the batch has no node to read
+    // here, so a prim an earlier edit moved onto the target of an internal
+    // arc goes unseen, as it does in `occupied`. Seeing it needs the index
+    // recomposed over the staged layers, or a per-layer projection of the
+    // batch.
+    // TODO(perf): each node holding the property walks its parent links, each
+    // spec node collects its stack's distinct layers, and the caller has
+    // already built the index under another borrow of the layers. One pass
+    // over the nodes that carries each node's subtree membership, run under
+    // the borrow the index is read with, would do this once per edit.
+    fn property_sites(
+        &self,
+        index: &pcp::PrimIndex,
+        top: pcp::NodeId,
+        property: &sdf::Path,
+        earlier: &[NamespaceEdit],
+    ) -> Result<PropertySites, NamespaceEditError> {
+        let mut sites = PropertySites::default();
+        let Some((_, name)) = property.split_property() else {
+            return Ok(sites);
+        };
+        let layers = self.stage.layer_view()?;
+        let stack = index.node(top).layer_stack_id();
+        // `all_nodes` leaves out the inert nodes, which contribute no spec.
+        for node in index.all_nodes().filter(|node| node.id() != top && node.has_specs()) {
+            // The node's own path keeps a variant selection, which its map
+            // function drops.
+            let Ok(unedited) = node.path().append_property(name) else {
+                continue;
+            };
+            let members = layers.distinct_members(node.layer_stack_id());
+            let written = |id: &pcp::LayerId| layers.stack_contains(stack, *id);
+            // In a layer the batch writes: where the earlier edits left the
+            // node's site, then the spec they left under that name, as the
+            // path it has before the batch.
+            let edited = members
+                .iter()
+                .any(written)
+                .then(|| project_path(node.path(), earlier))
+                .flatten()
+                .and_then(|site| site.append_property(name).ok())
+                .and_then(|spec| projected_origin(&spec, earlier));
+            let held = members.iter().any(|id| {
+                let spec = if written(id) { edited.as_ref() } else { Some(&unedited) };
+                spec.is_some_and(|spec| layers.try_layer(*id).is_some_and(|layer| layer.data().has_spec(spec)))
+            });
+            if !held {
+                continue;
+            }
+            // One walk up from the node ends at `top` for a node below it. A
+            // site it passes on the written stack that an earlier edit
+            // deleted drops the arc the node arrives across.
+            let mut below = false;
+            let mut severed = false;
+            let mut current = index.parent(node.id());
+            while let Some(id) = current {
+                if id == top {
+                    below = true;
+                    break;
+                }
+                let above = index.node(id);
+                severed |= above.layer_stack_id() == stack && project_path(above.path(), earlier).is_none();
+                current = index.parent(id);
+            }
+            if severed {
+                continue;
+            }
+            if below {
+                sites.below = true;
+            } else {
+                sites.outside = true;
+            }
+        }
+        Ok(sites)
+    }
+
     /// Whether a composed object (prim or property) occupies `path` after the
     /// `earlier` edits and so blocks a move onto it. A destination an earlier
     /// edit vacated round-trips to a different path and is free. Catches
     /// composed-only occupants the staged per-layer check cannot see, including a
     /// property arriving across a reference.
     fn occupied(&self, path: &sdf::Path, earlier: &[NamespaceEdit]) -> Result<bool, NamespaceEditError> {
+        // TODO: the projection reads the stage as it was before the batch, so an
+        // over an earlier reparent leaves inert, which `move_spec` removes,
+        // still occupies its path here and still counts as a local spec in
+        // `cross_arc_facts`. Projecting that cleanup needs each contributing
+        // layer's specs under the vacated parent after the earlier edits, a
+        // per-layer projection of the batch this composed one does not make.
         let Some(origin) = projected_origin(path, earlier) else {
             return Ok(false);
         };
@@ -943,17 +1082,24 @@ impl<'a> NamespaceProjection<'a> {
     /// ([`below_target`](TargetFacts::below_target)) only when it sits in a
     /// different layer stack than N: a local class or variant arc within N's own
     /// stack moves with N's specs and needs no relocate.
+    ///
+    /// A property is classified by the nodes holding a spec for it
+    /// ([`property_sites`](Self::property_sites)), read after `mapped_earlier`,
+    /// the `earlier` edits in the target's namespace. It is never a relocate
+    /// target, so it neither masks nor counts as content below the target.
     fn target_facts(
         &self,
         path: &sdf::Path,
         earlier: &[NamespaceEdit],
+        mapped_earlier: &[NamespaceEdit],
         stack: pcp::LayerStackId,
         target: &EditTarget,
     ) -> Result<TargetFacts, NamespaceEditError> {
-        let Some(origin) = projected_origin(path, earlier) else {
+        // For a property, the prim holding it now, which an earlier edit may
+        // have moved it onto.
+        let Some(prim) = projected_origin(&path.prim_path(), earlier) else {
             return Ok(TargetFacts::default());
         };
-        let prim = origin.prim_path();
         let index = Prim::new(self.stage, prim.clone()).prim_index().graph_composed()?;
         let target_spec = target.map_to_spec_path(&prim);
         let target_node = target_spec.as_ref().and_then(|spec| {
@@ -969,17 +1115,25 @@ impl<'a> NamespaceProjection<'a> {
             // requires-relocate error.
             return Ok(TargetFacts {
                 outside: index.all_nodes().any(|node| node.has_specs()),
-                below_target: false,
-                masks: false,
+                ..TargetFacts::default()
             });
         };
+        if path.is_property() {
+            // A property composes from the nodes holding a spec for it, which
+            // a prim spec alone does not make a node.
+            let sites = self.property_sites(&index, target_node, path, mapped_earlier)?;
+            return Ok(TargetFacts {
+                outside: sites.outside,
+                property_below: sites.below,
+                ..TargetFacts::default()
+            });
+        }
         let facts = classify_source_nodes(&index, &prim, Some(target_node));
         Ok(TargetFacts {
             below_target: facts.below_target,
             outside: facts.outside,
-            // A property cannot itself be a relocate target, so it never masks
-            // (matching `cross_arc_facts`'s property short-circuit).
-            masks: !path.is_property() && facts.masks,
+            property_below: false,
+            masks: facts.masks,
         })
     }
 }
@@ -1004,6 +1158,18 @@ struct TargetFacts {
     /// composed, so no single relocate can express the edit (mirrors the
     /// local-stack `masks` rejection in `cross_arc_facts`).
     masks: bool,
+    /// The source is a property with a spec in a node of N's subtree below N.
+    property_below: bool,
+}
+
+/// Where a property's specs sit relative to the node a batch writes at (see
+/// [`NamespaceProjection::property_sites`]).
+#[derive(Default)]
+struct PropertySites {
+    /// A node in the subtree below the written node holds a spec.
+    below: bool,
+    /// A node outside the written node's subtree holds a spec.
+    outside: bool,
 }
 
 /// The non-empty `layerRelocates` of each layer in `layer_ids`, keyed by layer:
@@ -1636,7 +1802,9 @@ fn apply_mapped_edit(layers: &mut [sdf::LayerEdit<'_>], edit: &MappedEdit) -> Re
 /// Move the spec subtree at `src` to `dst` within one layer: copy it then remove
 /// the source, returning whether a spec was present to move. The structural move
 /// shared by the local-stack and mapped authoring paths. A rename keeps its
-/// place among its siblings, as C++ moves with `SdfNamespaceEdit::Same`.
+/// place among its siblings, as C++ moves with `SdfNamespaceEdit::Same`. A
+/// reparent removes the source's ancestors it left as inert `over`s, nearest
+/// first, as C++ applies a reparent under `SdfCleanupEnabler`.
 // TODO(perf): a rename writes the owner's child list three times: the copy
 // appends the new name, the removal drops the old one, and the slot restore
 // moves the new name back. A move-with-index in `sdf` (C++
@@ -1651,6 +1819,11 @@ fn move_spec(layer: &mut sdf::LayerEdit<'_>, src: &sdf::Path, dst: &sdf::Path) -
         layer.remove_spec(src)?;
         if let Some(slot) = slot {
             slot.restore(layer.data_mut())?;
+        }
+        if let Some(parent) = src.parent()
+            && Some(&parent) != dst.parent().as_ref()
+        {
+            sdf::remove_inert(layer.data_mut(), &parent)?;
         }
     }
     Ok(moved)
@@ -1899,7 +2072,8 @@ fn projected_origin(path: &sdf::Path, earlier: &[NamespaceEdit]) -> Option<sdf::
 }
 
 /// Validate that `path` is an absolute, non-pseudo-root object path of the
-/// edit's `kind`. A non-absolute path maps through `invalid` to the caller's
+/// edit's `kind`. A path that is not absolute, or that names neither a prim
+/// nor a prim's own property, maps through `invalid` to the caller's
 /// source or destination error variant; a path of the wrong kind (a prim path
 /// for a property edit, or vice versa) is a [`KindMismatch`](NamespaceEditError::KindMismatch).
 // TODO: C++ `UsdNamespaceEditor` also refuses a source inside a prototype or
@@ -1913,7 +2087,10 @@ fn check_editable(
     if path.is_abs_root() {
         return Err(NamespaceEditError::PseudoRoot);
     }
-    if !path.is_abs() {
+    // A prim or a prim's own property, outside any variant selection (C++
+    // `_IsValidPrimEditPath` and `_IsValidPropertyEditPath`): a target path
+    // or a relational attribute is neither.
+    if !path.is_abs() || path.has_variant_selection() || !(path.is_prim() || path.is_prim_property()) {
         return Err(invalid(path.clone()));
     }
     if !kind.matches(path) {
@@ -1931,6 +2108,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::sdf::usda;
     use crate::sdf::{self, FieldKey, LayerOffset, Specifier, Variability, path};
     use crate::usd::stage::tests::MakeStage;
     use crate::usd::{self, EditTarget, EditTargetArc, Stage};
@@ -2208,6 +2386,107 @@ mod tests {
             .apply()
             .unwrap();
         assert_eq!(stage.prim("/P").unwrap().child_names().unwrap(), ["x", "y", "A"]);
+    }
+
+    /// A reparent removes the overs it leaves holding nothing, and keeps one
+    /// still holding an opinion.
+    #[test]
+    fn reparent_removes_inert_overs() {
+        let stage = Stage::builder().in_memory("root.usda").unwrap();
+        stage.define_prim("/A").unwrap();
+        stage.override_prim("/A/Empty/Deeper/Leaf").unwrap();
+        stage.override_prim("/A/Kept/Leaf").unwrap();
+        stage.create_attribute("/A/Kept.x", "double").unwrap();
+        NamespaceEditor::new(&stage)
+            .move_prim(path("/A/Empty/Deeper/Leaf").unwrap(), path("/A/Leaf").unwrap())
+            .unwrap()
+            .move_prim(path("/A/Kept/Leaf").unwrap(), path("/A/Leaf2").unwrap())
+            .unwrap()
+            .apply()
+            .unwrap();
+
+        let layer = stage.root_layer();
+        let data = layer.borrow();
+        assert!(!data.data().has_spec(&path("/A/Empty").unwrap()));
+        assert!(data.data().has_spec(&path("/A/Kept").unwrap()));
+        assert!(data.data().has_spec(&path("/A/Leaf").unwrap()));
+    }
+
+    /// A later edit in the batch sees the over an earlier reparent removed, as
+    /// two edits applied one after the other do.
+    #[test]
+    fn reparent_overs_sequential() {
+        let stage = Stage::builder().in_memory("root.usda").unwrap();
+        stage.define_prim("/A").unwrap();
+        stage.override_prim("/A/E/L").unwrap();
+        let result = NamespaceEditor::new(&stage)
+            .move_prim(path("/A/E/L").unwrap(), path("/X").unwrap())
+            .unwrap()
+            .move_prim(path("/A/E").unwrap(), path("/B").unwrap())
+            .unwrap()
+            .apply();
+        assert!(
+            matches!(result, Err(NamespaceEditError::SourceNotFound(_))),
+            "{result:?}"
+        );
+    }
+
+    /// An over a reparent leaves inert is gone before a later move of its
+    /// ancestor in the batch.
+    #[test]
+    fn reparent_overs_follow() {
+        let stage = Stage::builder().in_memory("root.usda").unwrap();
+        stage.define_prim("/A").unwrap();
+        stage.override_prim("/A/E/L").unwrap();
+        NamespaceEditor::new(&stage)
+            .move_prim(path("/A/E/L").unwrap(), path("/X").unwrap())
+            .unwrap()
+            .move_prim(path("/A").unwrap(), path("/Z").unwrap())
+            .unwrap()
+            .apply()
+            .unwrap();
+        let root = stage.root_layer();
+        assert!(authored(&root, "/Z"));
+        assert!(!authored(&root, "/Z/E"));
+    }
+
+    /// Moving a property to another prim removes the over it leaves holding
+    /// nothing.
+    #[test]
+    fn reparent_property_overs() {
+        let stage = Stage::builder().in_memory("root.usda").unwrap();
+        stage.define_prim("/A").unwrap();
+        stage.override_prim("/A/O").unwrap();
+        stage.create_attribute("/A/O.x", "double").unwrap();
+        NamespaceEditor::new(&stage)
+            .move_property(path("/A/O.x").unwrap(), path("/A.x").unwrap())
+            .unwrap()
+            .apply()
+            .unwrap();
+        let root = stage.root_layer();
+        assert!(!authored(&root, "/A/O"));
+        assert!(authored(&root, "/A.x"));
+    }
+
+    /// A reparent removes the over it leaves only in a layer it moved the
+    /// source out of: a layer the batch writes to fix an embedded path keeps
+    /// its own empty over.
+    #[test]
+    fn reparent_overs_per_layer() {
+        let root = "(\n    subLayers = [@./sub.usda@]\n)\ndef \"A\" {\n    over \"O\" {}\n    \
+                    def \"R\" {\n        rel r = </A/O/Leaf>\n    }\n}\n";
+        let sub = "over \"A\" {\n    over \"O\" {\n        def \"Leaf\" {}\n    }\n}\n";
+        let (_dir, stage) = usd::stage::tests::scene(&[("root.usda", root), ("sub.usda", sub)]).unwrap();
+        NamespaceEditor::new(&stage)
+            .move_prim(path("/A/O/Leaf").unwrap(), path("/A/Leaf").unwrap())
+            .unwrap()
+            .apply()
+            .unwrap();
+        let sub = sublayer(&stage);
+        assert!(!authored(&sub, "/A/O"));
+        assert!(authored(&stage.root_layer(), "/A/O"));
+        let targets = stage.relationship("/A/R.r").unwrap().targets().unwrap();
+        assert_eq!(targets, [path("/A/Leaf").unwrap()], "the root layer was written");
     }
 
     #[test]
@@ -2633,9 +2912,7 @@ mod tests {
                 }
             }
 "#;
-        let data = crate::usda::parser::Parser::new(text).parse().expect("parse usda");
-        let layer = sdf::Layer::new("root.usda", Box::new(sdf::Data::from_specs(data)));
-        let stage = Stage::builder().make_stage(vec![layer], 0, pcp::Diagnostics::default());
+        let stage = usda_stage(text);
         // The prim composes from both the direct opinion and the variant.
         assert!(valid(&stage, "/Prim/child"));
         let root = stage.root_layer().identifier().to_string();
@@ -3171,7 +3448,7 @@ mod tests {
         stage.set_edit_target(target).unwrap();
 
         let seen: Rc<Cell<Option<&'static str>>> = Rc::new(Cell::new(None));
-        {
+        let _sink = {
             let seen = seen.clone();
             stage
                 .add_sink(move |_: &Stage, change: &usd::CommittedChange<'_>| {
@@ -3181,8 +3458,8 @@ mod tests {
                         usd::Provenance::DirectLayerEdit => "direct",
                     }));
                 })
-                .unwrap();
-        }
+                .unwrap()
+        };
 
         NamespaceEditor::new(&stage)
             .move_prim(path("/Ref/A").unwrap(), path("/Ref/Renamed").unwrap())
@@ -3191,8 +3468,64 @@ mod tests {
             .unwrap();
 
         // Both model.usda and model_sub.usda moved their spec, so the commit drains
-        // two layer records; the merged change keeps the arc target's provenance.
+        // two layer records; the change keeps the arc target's provenance.
         assert_eq!(seen.get(), Some("target"));
+    }
+
+    /// A move spanning the local layer stack replays onto a mirror one layer
+    /// at a time, and undoes in both layers.
+    #[test]
+    fn multi_layer_replays() {
+        let make = || {
+            let mut root = sdf::Layer::new_in_memory("root.usda");
+            edit_layer(&mut root, |e| {
+                e.data_mut().set_field(
+                    &sdf::Path::abs_root(),
+                    FieldKey::SubLayers.as_str(),
+                    vt::Value::StringVec(vec!["sub.usda".into()]),
+                );
+                sdf::PrimSpec::new(e.data_mut(), "/A", Specifier::Def, "Xform").unwrap();
+            });
+            let mut sub = sdf::Layer::new_in_memory("sub.usda");
+            edit_layer(&mut sub, |e| {
+                sdf::PrimSpec::over(e.data_mut(), "/A").unwrap();
+                sdf::AttributeSpec::new(e.data_mut(), "/A.attr", "double", Variability::Varying, false).unwrap();
+            });
+            Stage::builder().make_stage(vec![root, sub], 0, pcp::Diagnostics::default())
+        };
+        let has_spec = |stage: &Stage, layer: &str, at: &str| {
+            let layer = stage.layer(layer).unwrap().expect("a layer of the stage");
+            layer.borrow().data().spec_type(&path(at).unwrap()).is_some()
+        };
+        let move_a = |stage: &Stage| {
+            NamespaceEditor::new(stage)
+                .move_prim(path("/A").unwrap(), path("/B").unwrap())
+                .unwrap()
+                .apply()
+                .unwrap();
+        };
+
+        let source = usd::ReplayStage::from(make());
+        move_a(&source);
+        let diffs = source.diff();
+        assert_eq!(diffs.len(), 2, "one diff per edited layer: {diffs:?}");
+        let mirror = make();
+        for diff in &diffs {
+            mirror.apply_diff(diff, usd::ApplyMode::SourceLayer).unwrap();
+        }
+        for layer in ["root.usda", "sub.usda"] {
+            assert!(has_spec(&mirror, layer, "/B"), "{layer}");
+            assert!(!has_spec(&mirror, layer, "/A"), "{layer}");
+        }
+        assert!(has_spec(&mirror, "sub.usda", "/B.attr"));
+
+        let undo = usd::UndoStage::from(make());
+        move_a(&undo);
+        assert!(undo.undo().unwrap());
+        for layer in ["root.usda", "sub.usda"] {
+            assert!(has_spec(&undo, layer, "/A"), "{layer}");
+            assert!(!has_spec(&undo, layer, "/B"), "{layer}");
+        }
     }
 
     /// A failed mapped relocate batch leaves the target's layer stack and the
@@ -3926,13 +4259,327 @@ mod tests {
             .unwrap()
             .move_property(path("/Ref/Renamed.attr").unwrap(), path("/Ref/Renamed.attr2").unwrap())
             .unwrap();
-        assert!(matches!(editor.can_apply(), Err(NamespaceEditError::SourceNotFound(_))));
+        assert!(matches!(
+            editor.can_apply(),
+            Err(NamespaceEditError::PropertyAcrossArc(_))
+        ));
         assert!(
             !layer_relocates(&stage.root_layer())
                 .iter()
                 .any(|(s, _)| s.is_property()),
             "no property relocate must be authored"
         );
+    }
+
+    /// A property with an opinion across a reference cannot be moved or deleted
+    /// through its local overrides alone, and is refused as C++ refuses it.
+    #[test]
+    fn rejects_property_across_arc() {
+        let mut root = sdf::Layer::new_in_memory("root.usda");
+        edit_layer(&mut root, |e| {
+            sdf::PrimSpec::new(e.data_mut(), "/Ref", Specifier::Def, "").unwrap();
+            e.data_mut().set_field(
+                &path("/Ref").unwrap(),
+                FieldKey::References.as_str(),
+                vt::Value::ReferenceListOp(sdf::ReferenceListOp::prepended([sdf::Reference {
+                    asset_path: "model.usda".into(),
+                    prim_path: path("/Model").unwrap(),
+                    ..Default::default()
+                }])),
+            );
+            sdf::PrimSpec::new(e.data_mut(), "/Ref/Geom", Specifier::Over, "").unwrap();
+            sdf::AttributeSpec::new(e.data_mut(), "/Ref/Geom.attr", "double", Variability::Varying, false).unwrap();
+        });
+        let mut model = sdf::Layer::new_in_memory("model.usda");
+        edit_layer(&mut model, |e| {
+            sdf::PrimSpec::new(e.data_mut(), "/Model", Specifier::Def, "Xform").unwrap();
+            sdf::PrimSpec::new(e.data_mut(), "/Model/Geom", Specifier::Def, "").unwrap();
+            sdf::AttributeSpec::new(e.data_mut(), "/Model/Geom.attr", "double", Variability::Varying, false).unwrap();
+        });
+        let stage = Stage::builder().make_stage(vec![root, model], 0, pcp::Diagnostics::default());
+        let mut editor = NamespaceEditor::new(&stage);
+        editor
+            .move_property(path("/Ref/Geom.attr").unwrap(), path("/Ref/Geom.attr2").unwrap())
+            .unwrap();
+        assert!(matches!(
+            editor.can_apply(),
+            Err(NamespaceEditError::PropertyAcrossArc(_))
+        ));
+        let mut editor = NamespaceEditor::new(&stage);
+        editor.delete_property(path("/Ref/Geom.attr").unwrap()).unwrap();
+        assert!(matches!(
+            editor.can_apply(),
+            Err(NamespaceEditError::PropertyAcrossArc(_))
+        ));
+    }
+
+    /// A `references` opinion on `prim` in the layer `asset` names, or in the
+    /// authoring layer when `asset` is empty.
+    fn reference(asset: &str, prim: &str) -> vt::Value {
+        vt::Value::ReferenceListOp(sdf::ReferenceListOp::prepended([sdf::Reference {
+            asset_path: asset.into(),
+            prim_path: path(prim).unwrap(),
+            ..Default::default()
+        }]))
+    }
+
+    /// A stage over one root layer parsed from `text`.
+    fn usda_stage(text: &str) -> Stage {
+        let data = usda::parser::Parser::new(text).parse().expect("parse usda");
+        let layer = sdf::Layer::new("root.usda", Box::new(sdf::Data::from_specs(data)));
+        Stage::builder().make_stage(vec![layer], 0, pcp::Diagnostics::default())
+    }
+
+    /// A stage whose `/Model` inherits the local class `/_class`. `/Model`
+    /// authors `x`, and the class authors each of `class_attrs`.
+    fn class_stage(class_attrs: &[&str]) -> Stage {
+        let mut root = sdf::Layer::new_in_memory("root.usda");
+        edit_layer(&mut root, |e| {
+            sdf::PrimSpec::new(e.data_mut(), "/_class", Specifier::Class, "").unwrap();
+            for name in class_attrs {
+                let attr = path("/_class").unwrap().append_property(*name).unwrap();
+                sdf::AttributeSpec::new(e.data_mut(), attr, "double", Variability::Varying, false).unwrap();
+            }
+            sdf::PrimSpec::new(e.data_mut(), "/Model", Specifier::Def, "").unwrap();
+            e.data_mut().set_field(
+                &path("/Model").unwrap(),
+                FieldKey::InheritPaths.as_str(),
+                vt::Value::PathListOp(sdf::PathListOp::prepended([path("/_class").unwrap()])),
+            );
+            sdf::AttributeSpec::new(e.data_mut(), "/Model.x", "double", Variability::Varying, false).unwrap();
+        });
+        Stage::builder().make_stage(vec![root], 0, pcp::Diagnostics::default())
+    }
+
+    /// A property whose class opinion an earlier edit in the batch deleted is
+    /// left with its local spec alone, and deletes with it.
+    #[test]
+    fn property_arc_site_deleted() {
+        let stage = class_stage(&["x"]);
+        let mut editor = NamespaceEditor::new(&stage);
+        editor.delete_property(path("/Model.x").unwrap()).unwrap();
+        assert!(matches!(
+            editor.can_apply(),
+            Err(NamespaceEditError::PropertyAcrossArc(_))
+        ));
+        NamespaceEditor::new(&stage)
+            .delete_property(path("/_class.x").unwrap())
+            .unwrap()
+            .delete_property(path("/Model.x").unwrap())
+            .unwrap()
+            .apply()
+            .unwrap();
+        assert!(!stage.has_spec(&path("/Model.x").unwrap()).unwrap());
+    }
+
+    /// A class property an earlier edit in the batch renamed onto the edited
+    /// property's name is an opinion across the arc.
+    #[test]
+    fn property_arc_site_moved() {
+        let stage = class_stage(&["y"]);
+        let mut editor = NamespaceEditor::new(&stage);
+        editor
+            .move_property(path("/_class.y").unwrap(), path("/_class.x").unwrap())
+            .unwrap()
+            .delete_property(path("/Model.x").unwrap())
+            .unwrap();
+        assert!(matches!(
+            editor.can_apply(),
+            Err(NamespaceEditError::PropertyAcrossArc(_))
+        ));
+    }
+
+    /// A class an earlier edit in the batch renamed still holds its opinion on
+    /// the property, at its new path.
+    #[test]
+    fn property_arc_site_renamed() {
+        let stage = class_stage(&["x"]);
+        let mut editor = NamespaceEditor::new(&stage);
+        editor
+            .move_prim(path("/_class").unwrap(), path("/_renamed").unwrap())
+            .unwrap()
+            .delete_property(path("/Model.x").unwrap())
+            .unwrap();
+        assert!(matches!(
+            editor.can_apply(),
+            Err(NamespaceEditError::PropertyAcrossArc(_))
+        ));
+    }
+
+    /// A property an earlier edit in the batch renamed is looked for across
+    /// the arc under its new name.
+    #[test]
+    fn property_arc_name_follows() {
+        let stage = class_stage(&["a"]);
+        NamespaceEditor::new(&stage)
+            .move_property(path("/Model.x").unwrap(), path("/Model.y").unwrap())
+            .unwrap()
+            .move_property(path("/_class.a").unwrap(), path("/_class.x").unwrap())
+            .unwrap()
+            .delete_property(path("/Model.y").unwrap())
+            .unwrap()
+            .apply()
+            .unwrap();
+        assert!(!stage.has_spec(&path("/Model.y").unwrap()).unwrap());
+    }
+
+    /// A property an earlier edit in the batch moved onto another prim is
+    /// checked against that prim's arcs.
+    #[test]
+    fn property_arc_prim_follows() {
+        let stage = class_stage(&["y"]);
+        stage.define_prim("/A").unwrap();
+        stage.create_attribute("/A.z", "double").unwrap();
+        let mut editor = NamespaceEditor::new(&stage);
+        editor
+            .delete_property(path("/Model.x").unwrap())
+            .unwrap()
+            .move_property(path("/A.z").unwrap(), path("/Model.z").unwrap())
+            .unwrap()
+            .move_property(path("/_class.y").unwrap(), path("/_class.z").unwrap())
+            .unwrap()
+            .delete_property(path("/Model.z").unwrap())
+            .unwrap();
+        assert!(matches!(
+            editor.can_apply(),
+            Err(NamespaceEditError::PropertyAcrossArc(_))
+        ));
+    }
+
+    /// Deleting the prim an internal reference targets drops what arrives
+    /// through it, so a later edit in the batch moves the local property alone.
+    #[test]
+    fn property_arc_site_severed() {
+        let mut root = sdf::Layer::new_in_memory("root.usda");
+        edit_layer(&mut root, |e| {
+            sdf::PrimSpec::new(e.data_mut(), "/Source", Specifier::Def, "").unwrap();
+            e.data_mut().set_field(
+                &path("/Source").unwrap(),
+                FieldKey::References.as_str(),
+                reference("ext.usda", "/X"),
+            );
+            sdf::PrimSpec::new(e.data_mut(), "/Model", Specifier::Def, "").unwrap();
+            e.data_mut().set_field(
+                &path("/Model").unwrap(),
+                FieldKey::References.as_str(),
+                reference("", "/Source"),
+            );
+            sdf::AttributeSpec::new(e.data_mut(), "/Model.attr", "double", Variability::Varying, false).unwrap();
+        });
+        let mut ext = sdf::Layer::new_in_memory("ext.usda");
+        edit_layer(&mut ext, |e| {
+            sdf::PrimSpec::new(e.data_mut(), "/X", Specifier::Def, "").unwrap();
+            sdf::AttributeSpec::new(e.data_mut(), "/X.attr", "double", Variability::Varying, false).unwrap();
+        });
+        let stage = Stage::builder().make_stage(vec![root, ext], 0, pcp::Diagnostics::default());
+        NamespaceEditor::new(&stage)
+            .delete_prim(path("/Source").unwrap())
+            .unwrap()
+            .delete_property(path("/Model.attr").unwrap())
+            .unwrap()
+            .apply()
+            .unwrap();
+        assert!(!stage.has_spec(&path("/Model.attr").unwrap()).unwrap());
+    }
+
+    /// Through a reference edit target, a property with an opinion across an
+    /// arc below the target is refused.
+    #[test]
+    fn arc_target_property_below() {
+        let mut root = sdf::Layer::new_in_memory("root.usda");
+        edit_layer(&mut root, |e| {
+            sdf::PrimSpec::new(e.data_mut(), "/Ref", Specifier::Def, "").unwrap();
+            e.data_mut().set_field(
+                &path("/Ref").unwrap(),
+                FieldKey::References.as_str(),
+                reference("model.usda", "/Model"),
+            );
+        });
+        let mut model = sdf::Layer::new_in_memory("model.usda");
+        edit_layer(&mut model, |e| {
+            sdf::PrimSpec::new(e.data_mut(), "/Model", Specifier::Def, "").unwrap();
+            sdf::PrimSpec::new(e.data_mut(), "/Model/Geom", Specifier::Def, "").unwrap();
+            e.data_mut().set_field(
+                &path("/Model/Geom").unwrap(),
+                FieldKey::References.as_str(),
+                reference("inner.usda", "/Inner"),
+            );
+            sdf::AttributeSpec::new(e.data_mut(), "/Model/Geom.attr", "double", Variability::Varying, false).unwrap();
+            sdf::AttributeSpec::new(e.data_mut(), "/Model/Geom.own", "double", Variability::Varying, false).unwrap();
+        });
+        let mut inner = sdf::Layer::new_in_memory("inner.usda");
+        edit_layer(&mut inner, |e| {
+            sdf::PrimSpec::new(e.data_mut(), "/Inner", Specifier::Def, "").unwrap();
+            sdf::AttributeSpec::new(e.data_mut(), "/Inner.attr", "double", Variability::Varying, false).unwrap();
+        });
+        let stage = Stage::builder().make_stage(vec![root, model, inner], 0, pcp::Diagnostics::default());
+        let target = stage
+            .edit_target_for_node(&path("/Ref").unwrap(), EditTargetArc::Reference)
+            .unwrap();
+        stage.set_edit_target(target).unwrap();
+
+        let mut editor = NamespaceEditor::new(&stage);
+        editor
+            .move_property(path("/Ref/Geom.attr").unwrap(), path("/Ref/Geom.attr2").unwrap())
+            .unwrap();
+        assert!(matches!(
+            editor.can_apply(),
+            Err(NamespaceEditError::PropertyAcrossArc(_))
+        ));
+        // A property the target's own stack alone authors moves directly.
+        NamespaceEditor::new(&stage)
+            .move_property(path("/Ref/Geom.own").unwrap(), path("/Ref/Geom.own2").unwrap())
+            .unwrap()
+            .apply()
+            .unwrap();
+        let model = stage.layer("model.usda").unwrap().expect("model layer").borrow();
+        assert!(model.data().has_spec(&path("/Model/Geom.own2").unwrap()));
+    }
+
+    /// A property authored only inside the variant a target writes moves there,
+    /// whatever prim spec sits outside the variant.
+    #[test]
+    fn variant_property_rename() {
+        let text = r#"#usda 1.0
+            def "Prim" (
+                variants = { string set = "sel" }
+                variantSets = "set"
+            ) {
+                def "child" {}
+                variantSet "set" = {
+                    "sel" {
+                        def "child" {
+                            double out
+                        }
+                    }
+                }
+            }
+"#;
+        let stage = usda_stage(text);
+        let root = stage.root_layer().identifier().to_string();
+        stage
+            .set_edit_target(EditTarget::for_local_direct_variant(root, path("/Prim{set=sel}").unwrap()).unwrap())
+            .unwrap();
+        NamespaceEditor::new(&stage)
+            .move_property(path("/Prim/child.out").unwrap(), path("/Prim/child.renamed").unwrap())
+            .unwrap()
+            .apply()
+            .unwrap();
+        let layer = stage.root_layer().borrow();
+        assert!(layer.data().has_spec(&path("/Prim{set=sel}child.renamed").unwrap()));
+    }
+
+    /// A relational attribute is not a property the editor moves.
+    #[test]
+    fn rejects_relational_attribute() {
+        let stage = sample();
+        let mut editor = NamespaceEditor::new(&stage);
+        editor.delete_property(path("/A.rel[/B].x").unwrap()).unwrap();
+        assert!(matches!(editor.can_apply(), Err(NamespaceEditError::InvalidSource(_))));
+        // Nor is a path through a variant selection.
+        let mut editor = NamespaceEditor::new(&stage);
+        editor.delete_property(path("/A{set=sel}.out").unwrap()).unwrap();
+        assert!(matches!(editor.can_apply(), Err(NamespaceEditError::InvalidSource(_))));
     }
 
     fn nested_ref_stage(children: &[&str]) -> Stage {
@@ -5165,13 +5812,23 @@ mod tests {
     fn guarded_stage(sub: &str) -> (TempDir, Stage, sdf::LayerHandle) {
         let root = "(\n    subLayers = [@./sub.usda@]\n)\ndef \"A\" {}";
         let (dir, stage) = usd::stage::tests::scene(&[("root.usda", root), ("sub.usda", sub)]).unwrap();
+        let sub = sublayer(&stage);
+        (dir, stage, sub)
+    }
+
+    /// The stage's `sub.usda` sublayer.
+    fn sublayer(stage: &Stage) -> sdf::LayerHandle {
         let sub = stage
             .layer_stack()
             .into_iter()
             .find(|id| id.ends_with("sub.usda"))
             .unwrap();
-        let sub = stage.layer(&sub).unwrap().expect("the sublayer is loaded");
-        (dir, stage, sub)
+        stage.layer(&sub).unwrap().expect("the sublayer is loaded")
+    }
+
+    /// Whether `layer` holds a spec at `p`.
+    fn authored(layer: &sdf::LayerHandle, p: &str) -> bool {
+        layer.borrow().data().has_spec(&path(p).unwrap())
     }
 
     /// The batch renaming `/A` to `/B`.

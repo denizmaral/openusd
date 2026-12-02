@@ -1,20 +1,22 @@
 //! The crate-root error type.
 //!
 //! Every module reports failures with its own error type (e.g.
-//! [`usda::ParseError`], [`pcp::QueryError`], [`sdf::AuthoringError`]); this
-//! module folds them into the one [`enum@Error`] end users consume, so `?`
+//! [`sdf::usda::ParseError`], [`pcp::QueryError`], [`sdf::AuthoringError`]);
+//! this module folds them into the one [`enum@Error`] end users consume, so `?`
 //! converges in application code and composed-stage queries have a single
 //! error type spanning the module boundaries a query crosses.
 
 use std::convert::Infallible;
 use std::{error, io, mem, result};
 
-use crate::{pcp, sdf, usd, usd_utils, usda, usdc, usdz, vt};
+use crate::sdf::{self, usda, usdc, usdz};
+use crate::{ar, pcp, ts, usd, usd_utils, vt};
 
 /// Largest module error nested directly in [`enum@Error`]; anything bigger is
-/// boxed so the enum stays within the size the assertion below pins. The
-/// boxes are justified against 64-bit layouts, so the budget-exceeded checks
-/// on the boxing `From` impls hold only there.
+/// boxed so the enum stays within the size the assertion below pins, as is
+/// one aligned wider than a word. The boxes are justified against 64-bit
+/// layouts, so the size and alignment checks on the boxing `From` impls hold
+/// only there.
 /// `Result<T, Error>` rides every composed-stage read query, so the error arm
 /// must not bloat the return ABI of calls that overwhelmingly succeed.
 const INLINE_ERROR_BUDGET: usize = 64;
@@ -54,6 +56,14 @@ pub enum Error {
     #[error(transparent)]
     Convert(Box<dyn error::Error + Send + Sync>),
 
+    /// A spline refused a knot or a retiming.
+    #[error(transparent)]
+    Spline(#[from] ts::Error),
+
+    /// Bytes do not decode as a spline.
+    #[error(transparent)]
+    SplineDecode(#[from] ts::DecodeError),
+
     /// A variable expression failed to parse.
     #[error(transparent)]
     Expr(#[from] sdf::ExprError),
@@ -81,6 +91,14 @@ pub enum Error {
     /// A `usdz` package failed to read or write.
     #[error(transparent)]
     Archive(Box<usdz::ArchiveError>),
+
+    /// A scheme resolver could not be given to a dispatcher.
+    #[error(transparent)]
+    Scheme(#[from] ar::SchemeError),
+
+    /// A stage builder could not open its stage as configured.
+    #[error(transparent)]
+    StageBuilder(#[from] usd::StageBuilderError),
 
     /// A stage population mask was built from an invalid path.
     #[error(transparent)]
@@ -163,8 +181,10 @@ impl From<usda::ParseError> for Error {
     }
 }
 
+// The archive error fits the budget but aligns wider than a word, which would
+// widen the whole enum.
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(mem::size_of::<usdz::ArchiveError>() > INLINE_ERROR_BUDGET);
+const _: () = assert!(mem::align_of::<usdz::ArchiveError>() > mem::align_of::<usize>());
 
 impl From<usdz::ArchiveError> for Error {
     fn from(error: usdz::ArchiveError) -> Self {

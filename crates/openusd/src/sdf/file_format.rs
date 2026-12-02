@@ -10,12 +10,13 @@
 //! (`find_by_extension` / `find_by_id`), mirroring C++
 //! `SdfFileFormat::FindByExtension` / `FindById`.
 
+use std::collections::BTreeMap;
 use std::io::{self, Seek, Write};
 use std::{error, fmt, mem};
 
 use bitflags::bitflags;
 
-use super::{AbstractData, DataError, LayerData, PathParseError};
+use super::{AbstractData, DataError, LayerData, PathParseError, usdz};
 use crate::{ar, tf};
 
 /// Error returned by [`FileFormat::read`] and [`FileFormat::write`].
@@ -59,6 +60,10 @@ pub enum FormatError {
     /// enum within the size the assertion below pins.
     #[error("no file format recognizes the content of {0}")]
     Unrecognized(Box<str>),
+
+    /// A [`FileFormatArgs`] entry names a value the format does not take.
+    #[error("invalid file format argument: {0}")]
+    Argument(Box<str>),
 }
 
 const _: () = assert!(mem::size_of::<FormatError>() <= 24);
@@ -127,6 +132,12 @@ pub trait WriteSeek: Write + Seek {}
 
 impl<T: Write + Seek + ?Sized> WriteSeek for T {}
 
+/// The arguments a layer is written with (C++
+/// `SdfFileFormat::FileFormatArguments`): options keyed by name, which a
+/// format reads to choose how it encodes the layer. A format ignores a key it
+/// does not read.
+pub type FileFormatArgs = BTreeMap<String, String>;
+
 /// A scene-description file format: the read/write bridge between a concrete
 /// encoding and [`AbstractData`].
 ///
@@ -140,8 +151,7 @@ pub trait FileFormat: Sync {
     fn format_id(&self) -> tf::Token;
 
     /// File extensions this format claims, without the leading dot. The first
-    /// is the canonical one; additional entries (e.g. `usdc` also claiming
-    /// `usd`) let one format be the default for an ambiguous extension.
+    /// is the canonical one.
     fn extensions(&self) -> &[&str];
 
     /// The operations this format supports (C++ `SdfFileFormat`'s
@@ -156,9 +166,10 @@ pub trait FileFormat: Sync {
 
     /// Whether a layer of this format is a package holding other assets (C++
     /// `SdfFileFormat::IsPackage`): it opens at its packaged root layer,
-    /// and as a dependency it is carried whole.
+    /// and as a dependency it is carried whole. A format is one when it has
+    /// a [`package_resolver`](Self::package_resolver).
     fn is_package(&self) -> bool {
-        false
+        self.package_resolver().is_some()
     }
 
     /// Whether a reload leaves an anonymous layer of this format as it is
@@ -166,6 +177,24 @@ pub trait FileFormat: Sync {
     /// empties it. Defaults to `true`.
     fn skip_anonymous_reload(&self) -> bool {
         true
+    }
+
+    /// Whether [`read`](Self::read) decodes the layer's own bytes and nothing
+    /// else, so the bytes can be read on one thread and decoded on another.
+    /// A format that reads other assets around its bytes, the documents a
+    /// layer includes or the package it lies in, leaves this `false`, the
+    /// default.
+    fn reads_own_bytes(&self) -> bool {
+        false
+    }
+
+    /// Whether decoding a layer of this format reads all of its bytes, as
+    /// parsing text does, so the time it takes grows with the layer's size.
+    /// A load with other layers to open does not wait for a large one. A
+    /// format that reads on demand, as the crate format reads its values,
+    /// leaves this `false`, the default.
+    fn decodes_eagerly(&self) -> bool {
+        false
     }
 
     /// Decode a layer's data from `bytes`, already read out of `source_name`.
@@ -181,14 +210,16 @@ pub trait FileFormat: Sync {
     fn read_bytes(&self, bytes: ar::AssetBuffer, source_name: &str) -> Result<LayerData, FormatError>;
 
     /// Read a layer's data from `resolved`, opening the asset (and any
-    /// sibling assets) through `resolver`.
+    /// sibling assets) through `resolver`, under the context the layer is
+    /// read under.
     ///
     /// A format that reads nothing but its own bytes needs only
     /// [`read_bytes`](Self::read_bytes); one that reaches for sibling assets
-    /// overrides this.
-    fn read(&self, resolver: &dyn ar::Resolver, resolved: &ar::ResolvedPath) -> Result<LayerData, FormatError> {
-        let bytes = resolver.open_asset(resolved)?.into_buffer()?;
-        self.read_bytes(bytes, &resolved.to_string())
+    /// overrides this, resolves them under the view's context, and lists
+    /// those its data was built from in [`Read::dependencies`].
+    fn read(&self, resolver: ar::ResolverView<'_>, resolved: &ar::ResolvedPath) -> Result<Read, FormatError> {
+        let bytes = resolver.resolver.open_asset(resolved)?.into_buffer()?;
+        Ok(self.read_bytes(bytes, &resolved.to_string())?.into())
     }
 
     /// Resolves the real path of the layer to open at `resolved` — the location
@@ -196,59 +227,77 @@ pub trait FileFormat: Sync {
     /// (C++ `SdfLayer::GetRealPath`) — or `None` if this format cannot read it
     /// there.
     ///
-    /// The default is the identity: an ordinary layer loads from the location
-    /// it resolved to. A package format overrides this to select the package's
-    /// root layer, followed into a package nested as its first entry
+    /// An ordinary layer loads from the location it resolved to. A package
+    /// opens at its root layer, followed into a package nested as its root
     /// (`pkg.usdz` → `pkg.usdz[root.usd]`), so the package composes as an
-    /// ordinary layer stack and the paths authored inside it
-    /// anchor in-package; a package it cannot open returns `None`. Opening the
-    /// asset goes through `resolver` so a host-provided byte source is honored.
-    fn resolve_layer(&self, _resolver: &dyn ar::Resolver, resolved: &ar::ResolvedPath) -> Option<ar::ResolvedPath> {
+    /// ordinary layer stack and the paths authored inside it anchor
+    /// in-package. The default asks this format's
+    /// [`package_resolver`](Self::package_resolver), then the reader
+    /// `resolver` has for each nested level, for the
+    /// [`root`](ar::PackageFiles::root) it lists. A package with no listing or
+    /// no root, or a chain nested deeper than [`usdz::MAX_NESTING`], opens at
+    /// the level reached, whose read reports the failure. Opening the asset
+    /// goes through `resolver` so a host-provided byte source is honored.
+    fn resolve_layer(&self, resolver: &dyn ar::Resolver, resolved: &ar::ResolvedPath) -> Option<ar::ResolvedPath> {
+        let Some(mut reader) = self.package_resolver() else {
+            return Some(resolved.clone());
+        };
+        let mut package = resolved.clone();
+        for _ in 0..=usdz::MAX_NESTING {
+            let Some(root) = reader.files(resolver, &package).and_then(|files| files.root) else {
+                return Some(package);
+            };
+            let nested = ar::ResolvedPath::new(ar::join_package_relative_path(package.as_str(), &root));
+            let Some(next) = resolver.package(nested.as_str()) else {
+                return Some(nested);
+            };
+            (package, reader) = (nested, next);
+        }
         Some(resolved.clone())
     }
 
-    /// What the package at `package` holds, for a package format that can
-    /// list it, or `None`: a format that is no package, one that cannot list
-    /// its contents, or a package it cannot open. Opening the asset goes
-    /// through `resolver`, under the caller's cache scope.
-    ///
-    /// The default lists nothing.
-    fn package_files(&self, _resolver: &dyn ar::Resolver, _package: &ar::ResolvedPath) -> Option<PackageFiles> {
-        None
-    }
-
-    /// Drops what the calling thread's [`ar::CacheScope`] keeps of the
-    /// package at `package`, read through `resolver`, and of the packages
-    /// nested in it, so the scope's next read of them opens them as they are
-    /// now. The default keeps nothing in a scope.
-    fn forget_package(&self, _resolver: &dyn ar::Resolver, _package: &str) {}
-
-    /// The file of `package` that is its root layer (C++
-    /// `SdfFileFormat::GetPackageRootLayerPath`), or `None` for a format
-    /// that is no package or a package with no files.
-    fn package_root<'m>(&self, _package: &'m PackageFiles) -> Option<&'m str> {
+    /// The reader of this format's packages, through which their assets are
+    /// resolved, opened and listed (C++ `ArPackageResolver`, which a package
+    /// format's plugin pairs with its `SdfFileFormat`), or `None` for a format
+    /// that is no package. It serves the extensions the format claims.
+    fn package_resolver(&self) -> Option<&'static dyn ar::PackageResolver> {
         None
     }
 
     /// Whether this format can read an asset whose leading bytes are `prefix`
-    /// (C++ `SdfFileFormat::CanRead`). Used to disambiguate an extension claimed
-    /// by more than one format — binary vs text `.usd` — by content. The default
-    /// has no content signature; a binary format overrides it to match its magic.
+    /// (C++ `SdfFileFormat::CanRead`), which tells the format of bytes that
+    /// came with no extension. The default has no content signature; a format
+    /// with one overrides it to match its magic.
     fn matches_content(&self, _prefix: &[u8]) -> bool {
         false
     }
 
-    /// Serialize `data` to `sink` in this format.
-    fn write(&self, data: &dyn AbstractData, sink: &mut dyn WriteSeek) -> Result<(), FormatError>;
+    /// The format a layer of this one whose leading bytes are `prefix` is
+    /// read and saved in, for a format standing for others (C++
+    /// `SdfUsdFileFormat`, a `.usd` layer in the crate or text encoding), or
+    /// `None` for a format that reads its layers itself, the default. A load
+    /// that reads the layer's bytes before decoding them asks it, and the
+    /// layer records the format named here as the one it was read in.
+    fn delegate(&self, _prefix: &[u8]) -> Option<&'static dyn FileFormat> {
+        None
+    }
+
+    /// Serialize `data` to `sink` in this format, under `args`.
+    fn write(
+        &self,
+        data: &dyn AbstractData,
+        sink: &mut dyn WriteSeek,
+        args: &FileFormatArgs,
+    ) -> Result<(), FormatError>;
 
     /// Serializes `data` into memory for a layer that rebinds to what it
     /// writes. A format whose data decodes from its bytes on demand builds
     /// that data from what its writer already knows, and no structural
     /// decode runs. The default serializes through [`write`](Self::write)
     /// and returns no data.
-    fn write_bytes(&self, data: &dyn AbstractData) -> Result<Written, FormatError> {
+    fn write_bytes(&self, data: &dyn AbstractData, args: &FileFormatArgs) -> Result<Written, FormatError> {
         let mut sink = io::Cursor::new(Vec::new());
-        self.write(data, &mut sink)?;
+        self.write(data, &mut sink, args)?;
         Ok(Written {
             bytes: ar::SharedBuffer::new(sink.into_inner()),
             data: None,
@@ -256,16 +305,27 @@ pub trait FileFormat: Sync {
     }
 }
 
-/// The files one package holds, at one level of nesting, in the order they
-/// are stored ([`FileFormat::package_files`]; C++ iterates an
-/// `SdfZipFile`'s files).
-///
-/// A package nested in another has files of its own, keyed by its packaged
-/// path (`outer.usdz[inner.usdz]`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PackageFiles {
-    /// The file names, in the order they are stored.
-    pub files: Vec<String>,
+/// What [`FileFormat::read`] reads of a layer.
+pub struct Read {
+    /// The layer's data.
+    pub data: LayerData,
+    /// The resolved paths of the assets other than the layer's own that its
+    /// data was read from, such as the documents it includes (C++
+    /// `SdfFileFormat::GetExternalAssetDependencies`). A
+    /// [reload](super::Layer::reload) reads the layer again when one of them
+    /// changed. The layers a layer composes, its sublayers, references and
+    /// payloads, are not among them.
+    pub dependencies: Vec<ar::ResolvedPath>,
+}
+
+impl From<LayerData> for Read {
+    /// `data`, read from the layer's own asset alone.
+    fn from(data: LayerData) -> Self {
+        Self {
+            data,
+            dependencies: Vec::new(),
+        }
+    }
 }
 
 /// What [`FileFormat::write_bytes`] produces: the serialized bytes and, for
@@ -283,10 +343,10 @@ pub struct Written {
 mod tests {
     use super::*;
     use crate::ar::{DefaultResolver, Resolver};
+    use crate::sdf::usda::UsdaFileFormat;
+    use crate::sdf::usdc::UsdcFileFormat;
+    use crate::sdf::usdz::UsdzFileFormat;
     use crate::sdf::{self, SpecType};
-    use crate::usda::UsdaFileFormat;
-    use crate::usdc::UsdcFileFormat;
-    use crate::usdz::UsdzFileFormat;
     use crate::vt;
 
     /// Build a one-prim layer's data for write/read round-tripping.
@@ -307,12 +367,20 @@ mod tests {
         let path = dir.path().join(format!("rt.{ext}"));
 
         let mut file = std::fs::File::create(&path).unwrap();
-        format.write(&data, &mut file).unwrap();
+        format.write(&data, &mut file, &FileFormatArgs::new()).unwrap();
         drop(file);
 
         let resolver = DefaultResolver::new();
-        let resolved = resolver.resolve(path.to_str().unwrap()).unwrap();
-        let read = format.read(&resolver, &resolved).unwrap();
+        let resolved = resolver
+            .resolve(path.to_str().unwrap(), ar::ResolverContext::empty())
+            .unwrap();
+        let read = format
+            .read(
+                ar::ResolverView::new(&resolver, ar::ResolverContext::empty()),
+                &resolved,
+            )
+            .unwrap()
+            .data;
 
         let foo = sdf::path("/Foo").unwrap();
         assert_eq!(read.spec_type(&foo), Some(SpecType::Prim));

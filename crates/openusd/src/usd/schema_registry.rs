@@ -11,7 +11,7 @@
 //! named after the schema identifier — the shape OpenUSD's
 //! `generatedSchema.usda` already has; every property a schema defines, with
 //! its fallback value, lives on that class prim. The manifest supplies what a
-//! flattened layer cannot: each schema's [`SchemaKind`](super::SchemaKind) and
+//! flattened layer cannot: each schema's [`SchemaKind`] and
 //! its base schemas. C++ keeps that in `plugInfo.json`; see
 //! [`SchemaRegistryBuilder::family`] for the format.
 //!
@@ -128,7 +128,7 @@ impl MetadataField {
 /// This is the cheap tier: identity, kind, inheritance, how the schema
 /// applies, and its [`plug_info`](Self::plug_info), read from the family's
 /// manifest or declarations. The properties and fallback values a schema
-/// defines live in its [`PrimDefinition`](super::PrimDefinition).
+/// defines live in its [`PrimDefinition`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchemaInfo {
     identifier: tf::Token,
@@ -151,7 +151,7 @@ pub struct SchemaInfo {
 /// schema's properties are.
 ///
 /// The registry keeps the parsed [`sdf::Data`] rather than an
-/// [`sdf::Layer`](crate::sdf::Layer) because a layer carries change-notification
+/// [`sdf::Layer`] because a layer carries change-notification
 /// state that is neither `Send` nor `Sync`, while a registry is shared across
 /// stages and threads. Reading a fallback is a field read on this store, so
 /// nothing is copied until a caller asks for an owned value.
@@ -805,7 +805,7 @@ impl SchemaRegistry {
         // rather than read as metadata, plus `customData`, which carries the
         // schema generator's own bookkeeping, and `kind`, whose fallback prim
         // composition deliberately ignores.
-        const RESOLVED: [sdf::FieldKey; 10] = [
+        const RESOLVED: [sdf::FieldKey; 11] = [
             sdf::FieldKey::Active,
             sdf::FieldKey::ConnectionPaths,
             sdf::FieldKey::CustomData,
@@ -814,6 +814,7 @@ impl SchemaRegistry {
             sdf::FieldKey::Specifier,
             sdf::FieldKey::TargetPaths,
             sdf::FieldKey::TimeSamples,
+            sdf::FieldKey::Spline,
             sdf::FieldKey::Clips,
             sdf::FieldKey::ClipSets,
         ];
@@ -1786,7 +1787,6 @@ impl SchemaRegistryBuilder {
     /// Per registered schema, itself and every registered schema its bases
     /// reach, for [`SchemaRegistry::is_a`] and auto-apply resolution.
     fn lineages(&self) -> Lineages {
-        // TODO(rayon): each schema's walk is independent of the others'.
         self.infos
             .keys()
             .map(|schema| {
@@ -1831,7 +1831,6 @@ impl SchemaRegistryBuilder {
             return AutoApplied::new();
         }
 
-        // TODO(rayon): each schema's list is independent of the others'.
         lineages
             .iter()
             .filter_map(|(schema, lineage)| {

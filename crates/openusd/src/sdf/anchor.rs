@@ -9,16 +9,20 @@
 //! needs from their assets ([`ReadListing`], through [`absolute_path_at`]).
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
-use super::{Layer, LayerRegistry, LayerStore, PackageFiles, PackageListings, StoreRead};
-use crate::{ar, usdz};
+use super::{Layer, LayerRegistry, LivePackages, PackageListings, usdz};
+use crate::ar;
 
-/// What the anchoring rules read of a package: its listing.
+/// What the anchoring rules read of a package: whether a location is one,
+/// and its listing.
 pub(crate) trait Listing {
-    /// What `package` holds, or `None` for a package that cannot be opened,
-    /// which holds nothing to anchor at.
-    fn files(&mut self, package: &str) -> Option<Rc<PackageFiles>>;
+    /// What `package` holds, its root layer included, or `None` for a
+    /// package that cannot be opened, which holds nothing to anchor at.
+    fn files(&mut self, package: &str) -> Option<Arc<ar::PackageFiles>>;
+
+    /// Whether the resolved `location` is a package a reader reads into.
+    fn is_package(&mut self, location: &str) -> bool;
 }
 
 /// A [`Listing`] of the packages a layer store holds.
@@ -26,37 +30,44 @@ pub(crate) trait Listing {
 /// A layer read from a package holds the packages it lies in and those its
 /// innermost package's root descends through ([`held_packages`]), the only
 /// packages the anchoring rules read for a path that layer authors.
-pub(crate) struct HeldListing<'a, 'r>(pub(crate) &'a StoreRead<'r>);
+pub(crate) struct HeldListing<'a>(pub(crate) LivePackages<'a>);
 
-impl Listing for HeldListing<'_, '_> {
-    fn files(&mut self, package: &str) -> Option<Rc<PackageFiles>> {
-        let held = self.0.package(package);
+impl Listing for HeldListing<'_> {
+    fn files(&mut self, package: &str) -> Option<Arc<ar::PackageFiles>> {
+        let held = self.0.get(package);
         debug_assert!(
             held.is_some(),
             "a live layer holds every package a path it authors is anchored in: {package}"
         );
         held?.files().cloned()
     }
+
+    /// Whether the store holds `location` as a package: a layer holds every
+    /// package it lies in, is anchored at, or whose root it descends to.
+    fn is_package(&mut self, location: &str) -> bool {
+        self.0.get(location).is_some()
+    }
 }
 
-/// A [`Listing`] read from the packages' assets, each listed once, where
-/// `store`, when one is given, holds no listing: a package a live layer
-/// holds answers with the listing held, a failed one included.
+/// A [`Listing`] read from the packages' assets, each listed once. A
+/// package among the live packages of a layer store, when it is given them,
+/// answers with the listing held, a failed one included.
 pub(crate) struct ReadListing<'a> {
     resolver: &'a dyn ar::Resolver,
-    store: Option<&'a LayerStore>,
-    listed: HashMap<String, Option<Rc<PackageFiles>>>,
+    held: Option<LivePackages<'a>>,
+    listed: HashMap<String, Option<Arc<ar::PackageFiles>>>,
     /// Shares one open of each package among the listings, begun at the
     /// first that reads an asset.
     scope: Option<ar::CacheScope>,
 }
 
 impl<'a> ReadListing<'a> {
-    /// A listing through `resolver`, reading what `store` holds first.
-    pub(crate) fn new(resolver: &'a dyn ar::Resolver, store: Option<&'a LayerStore>) -> Self {
+    /// A listing through `resolver`, reading the listings of the live
+    /// `held` packages first.
+    pub(crate) fn new(resolver: &'a dyn ar::Resolver, held: Option<LivePackages<'a>>) -> Self {
         Self {
             resolver,
-            store,
+            held,
             listed: HashMap::new(),
             scope: None,
         }
@@ -64,33 +75,43 @@ impl<'a> ReadListing<'a> {
 }
 
 impl Listing for ReadListing<'_> {
-    fn files(&mut self, package: &str) -> Option<Rc<PackageFiles>> {
+    fn files(&mut self, package: &str) -> Option<Arc<ar::PackageFiles>> {
         if let Some(files) = self.listed.get(package) {
             return files.clone();
         }
         let held = self
-            .store
-            .and_then(|store| Some(store.read().ok()?.package(package)?.files().cloned()));
+            .held
+            .and_then(|packages| Some(packages.get(package)?.files().cloned()));
         let files = held.unwrap_or_else(|| {
             self.scope.get_or_insert_with(ar::CacheScope::begin);
-            LayerRegistry::list_package(self.resolver, package).map(Rc::new)
+            LayerRegistry::list_package(self.resolver, package).map(Arc::new)
         });
         self.listed.insert(package.to_owned(), files.clone());
         files
     }
+
+    /// Whether the resolver has a reader for `location`'s package.
+    fn is_package(&mut self, location: &str) -> bool {
+        self.resolver.package(location).is_some()
+    }
 }
 
 /// `asset_path`, authored in a layer anchored at `anchor`, as an identifier
-/// through `resolver` (C++ `SdfComputeAssetPathRelativeToLayer`), each
-/// package the rules read listed from its asset. An empty path and an
-/// anonymous layer identifier are returned as they are, and `anchor` is
-/// `None` for an anonymous layer.
+/// through `resolver`, under its context (C++
+/// `SdfComputeAssetPathRelativeToLayer`), each package the rules read listed
+/// from its asset. An empty path and an anonymous layer identifier are
+/// returned as they are, and `anchor` is `None` for an anonymous layer.
 pub(crate) fn absolute_path_at(
-    resolver: &dyn ar::Resolver,
+    resolver: ar::ResolverView<'_>,
     anchor: Option<&ar::ResolvedPath>,
     asset_path: &str,
 ) -> String {
-    absolute_path_with(resolver, anchor, asset_path, &mut ReadListing::new(resolver, None))
+    absolute_path_with(
+        resolver,
+        anchor,
+        asset_path,
+        &mut ReadListing::new(resolver.resolver, None),
+    )
 }
 
 /// [`absolute_path_at`] over the package listings `listing` answers.
@@ -101,19 +122,17 @@ pub(crate) fn absolute_path_at(
 /// the layer. A search path, any other relative path, is anchored there when
 /// the package holds that entry, else beside the package's root layer when
 /// the package holds that one, else as the resolver anchors it at the
-/// package. A package's root layer here is its first entry, of any type,
-/// followed into a package nested there. Every other path goes through
-/// [`ar::create_identifier`].
+/// package. A package's root layer here is the one its reader lists
+/// ([`ar::PackageFiles::root`]), followed into a package nested there.
+/// Every other path goes through the resolver's
+/// [`create_identifier`](ar::Resolver::create_identifier).
 //
 // TODO: format arguments (`:SDF_FORMAT_ARGS:`) are not split from the path
 // before it is anchored, nor joined back after.
 //
-// TODO(perf): the default resolver canonicalizes through the filesystem, so
-// each call runs a `canonicalize`. Cache identifiers per `(anchor location,
-// asset_path)` within an `ar::CacheScope`; `PackageFiles::files` is
-// searched linearly per search path.
+// TODO(perf): `PackageFiles::files` is searched linearly per search path.
 pub(crate) fn absolute_path_with(
-    resolver: &dyn ar::Resolver,
+    resolver: ar::ResolverView<'_>,
     anchor: Option<&ar::ResolvedPath>,
     asset_path: &str,
     listing: &mut dyn Listing,
@@ -125,41 +144,41 @@ pub(crate) fn absolute_path_with(
     // and keeps the entry it names.
     if let Some((package, entry)) = ar::split_authored_package(asset_path) {
         let package = absolute_path_with(resolver, anchor, &package, listing);
-        return ar::nest_packaged_path(&package, &entry);
+        return ar::join_package_relative_path(&package, &entry);
     }
     // A URI the resolver handles names its asset whole, wherever it is
     // authored: C++ hands it that resolver once the packaged path it would
     // otherwise name fails to resolve.
-    if let Some(anchor) = anchor.map(|anchor| anchor.to_string_lossy())
+    if let Some(anchor) = anchor.map(ar::ResolvedPath::as_str)
         && ar::is_relative_path(asset_path)
-        && !ar::is_uri(resolver, asset_path)
+        && !resolver.resolver.is_uri(asset_path)
     {
         // C++ `Sdf_IsPackageOrPackagedLayer`: the anchor is a package itself,
         // whose root layer the path is authored in, a nested one
         // (`outer.usdz[inner.usdz]`) included, or a layer inside a package.
         // A layer anchored at a package is its root layer already, so the
         // root's fallback is the same lookup.
-        let (site, at_root) = if LayerRegistry::is_package(resolver.extension(&anchor)) {
-            (Some(expand_root(listing, anchor.into_owned())), true)
+        let (site, at_root) = if listing.is_package(anchor) {
+            (Some(expand_root(listing, anchor.to_owned())), true)
         } else {
-            (ar::split_package_relative_path_inner(&anchor), false)
+            (ar::split_package_relative_path_inner(anchor), false)
         };
         if let Some((package, layer)) = site {
-            let entry = ar::join_packaged_path(parent(&layer), asset_path);
+            let entry = ar::join_packaged_path(ar::packaged_parent(&layer), asset_path);
             // C++ tells a search path by its first character alone.
             if asset_path.starts_with('.') || holds(listing, &package, &entry) {
-                return ar::nest_packaged_path(&package, &entry);
+                return ar::join_package_relative_path(&package, &entry);
             }
             if !at_root {
                 let (package, root) = expand_root(listing, package);
-                let entry = ar::join_packaged_path(parent(&root), asset_path);
+                let entry = ar::join_packaged_path(ar::packaged_parent(&root), asset_path);
                 if holds(listing, &package, &entry) {
-                    return ar::nest_packaged_path(&package, &entry);
+                    return ar::join_package_relative_path(&package, &entry);
                 }
             }
         }
     }
-    ar::create_identifier(resolver, asset_path, anchor)
+    resolver.create_identifier(asset_path, anchor)
 }
 
 /// The packages a layer read from `real_path` holds while it lives,
@@ -168,7 +187,7 @@ pub(crate) fn absolute_path_with(
 /// descends through. These are the packages [`absolute_path_with`] reads
 /// for a path the layer authors.
 pub(crate) fn held_packages(real_path: &str, listing: &mut dyn Listing) -> PackageListings {
-    let innermost = if is_package(real_path) {
+    let innermost = if listing.is_package(real_path) {
         real_path.to_owned()
     } else if let Some((package, _)) = ar::split_package_relative_path_inner(real_path) {
         package
@@ -187,32 +206,28 @@ pub(crate) fn held_packages(real_path: &str, listing: &mut dyn Listing) -> Packa
         .collect()
 }
 
-/// `package` paired with its root layer, its first entry followed into each
-/// package nested there, the pair naming that innermost package (C++
-/// `_ExpandPackagePath`). A package that holds nothing has an empty root.
+/// `package` paired with its root layer, followed into each package nested
+/// there, the pair naming that innermost package (C++ `_ExpandPackagePath`).
+/// A package with no root layer has an empty root.
 fn expand_root(listing: &mut dyn Listing, mut package: String) -> (String, String) {
-    let mut root = first_entry(listing, &package);
+    let mut root = package_root(listing, &package);
     for _ in 0..usdz::MAX_NESTING {
-        if !is_package(&root) {
+        let nested = ar::join_package_relative_path(&package, &root);
+        if root.is_empty() || !listing.is_package(&nested) {
             break;
         }
-        package = ar::nest_packaged_path(&package, &root);
-        root = first_entry(listing, &package);
+        package = nested;
+        root = package_root(listing, &package);
     }
     (package, root)
 }
 
-/// The root layer of `package` as its format names it from the package's
-/// listing ([`FileFormat::package_root`](super::FileFormat::package_root)),
-/// or empty.
-fn first_entry(listing: &mut dyn Listing, package: &str) -> String {
-    let Some(files) = listing.files(package) else {
-        return String::new();
-    };
-    super::layer_registry::builtin_format(ar::extension(package))
-        .and_then(|format| format.package_root(&files))
+/// The root layer of `package` its listing names, or empty.
+fn package_root(listing: &mut dyn Listing, package: &str) -> String {
+    listing
+        .files(package)
+        .and_then(|files| files.root.clone())
         .unwrap_or_default()
-        .to_owned()
 }
 
 /// Whether `package` holds `entry`: whether the packaged path resolves.
@@ -222,16 +237,6 @@ fn holds(listing: &mut dyn Listing, package: &str, entry: &str) -> bool {
         .is_some_and(|held| held.files.iter().any(|stored| stored == entry))
 }
 
-/// The directory part of a packaged path, empty at the package's root.
-fn parent(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(dir, _)| dir)
-}
-
-/// Whether `path` names a package by its extension.
-fn is_package(path: &str) -> bool {
-    LayerRegistry::is_package(ar::extension(path))
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -239,7 +244,17 @@ mod tests {
 
     use super::*;
     use crate::Result;
-    use crate::usdz::tests::package;
+    use crate::sdf::layer_registry::tests::{Repo, dispatcher};
+    use crate::sdf::usdz::tests::package;
+
+    /// [`absolute_path_at`] through `resolver` under the empty context.
+    fn at(resolver: &dyn ar::Resolver, anchor: Option<&ar::ResolvedPath>, asset_path: &str) -> String {
+        absolute_path_at(
+            ar::ResolverView::new(resolver, ar::ResolverContext::empty()),
+            anchor,
+            asset_path,
+        )
+    }
 
     /// A package of `entries` written in a new directory, and its canonical
     /// path.
@@ -259,9 +274,9 @@ mod tests {
 ";
         let (_dir, pkg) = package_at(&[("dir/root.usda", layer), ("dir/x.usda", layer), ("x.usda", layer)])?;
         let anchor = ar::ResolvedPath::new(ar::join_package_relative_path(&pkg, "dir/root.usda"));
-        let resolver = ar::DefaultResolver::new();
+        let resolver = dispatcher();
         assert_eq!(
-            absolute_path_at(&resolver, Some(&anchor), "x.usda"),
+            at(&resolver, Some(&anchor), "x.usda"),
             ar::join_package_relative_path(&pkg, "dir/x.usda")
         );
         Ok(())
@@ -279,14 +294,14 @@ mod tests {
             ("dir/x.usda", layer),
         ])?;
         let anchor = ar::ResolvedPath::new(ar::join_package_relative_path(&pkg, "sub/layer.usda"));
-        let resolver = ar::DefaultResolver::new();
+        let resolver = dispatcher();
         assert_eq!(
-            absolute_path_at(&resolver, Some(&anchor), "x.usda"),
+            at(&resolver, Some(&anchor), "x.usda"),
             ar::join_package_relative_path(&pkg, "dir/x.usda")
         );
         // A path that opens with `.` stays beside the layer, held or not.
         assert_eq!(
-            absolute_path_at(&resolver, Some(&anchor), "./x.usda"),
+            at(&resolver, Some(&anchor), "./x.usda"),
             ar::join_package_relative_path(&pkg, "sub/x.usda")
         );
         Ok(())
@@ -307,11 +322,27 @@ mod tests {
 ",
         )?;
         let anchor = ar::ResolvedPath::new(ar::join_package_relative_path(&pkg, "root.usda"));
-        let resolver = ar::DefaultResolver::new();
+        let resolver = dispatcher();
         let beside = dir.path().join("x.usda").canonicalize()?;
+        assert_eq!(at(&resolver, Some(&anchor), "x.usda"), beside.to_string_lossy());
+        Ok(())
+    }
+
+    /// A search path the authoring layer's directory lacks is found beside
+    /// the root layer of a package whose location carries a query, its
+    /// format read through the resolver's extension hook.
+    #[test]
+    fn search_path_versioned_root() -> Result<()> {
+        let bytes = package(&[
+            ("main/root.usda", b"#usda 1.0\n"),
+            ("main/t.png", b"png"),
+            ("other/sub.usda", b"#usda 1.0\n"),
+        ]);
+        let resolver = Repo(bytes);
+        let layer = Layer::open_with(resolver, "repo://models/scene.usdz?rev=2[other/sub.usda]")?;
         assert_eq!(
-            absolute_path_at(&resolver, Some(&anchor), "x.usda"),
-            beside.to_string_lossy()
+            layer.absolute_path("t.png"),
+            "repo://models/scene.usdz?rev=2[main/t.png]"
         );
         Ok(())
     }
@@ -323,32 +354,30 @@ mod tests {
     fn in_package_anchor_crosses_dirs() {
         let anchor = ar::ResolvedPath::new("pkg.usdz[geom/scene.usda]");
         assert_eq!(
-            absolute_path_at(&ar::DefaultResolver::new(), Some(&anchor), "../tex/foo.usda"),
+            at(&dispatcher(), Some(&anchor), "../tex/foo.usda"),
             "pkg.usdz[tex/foo.usda]",
         );
     }
 
-    /// The package rules apply whatever the resolver: one that knows nothing
-    /// of packages still has a packaged layer's paths anchored inside its
-    /// package.
+    /// The package rules apply whatever the resolver the dispatcher wraps:
+    /// one that knows nothing of packages still has a packaged layer's paths
+    /// anchored inside its package.
     #[test]
     fn custom_resolver_nests() {
-        let resolver = ar::tests::TestResolver(|| Err(io::ErrorKind::NotFound.into()));
+        let primary = ar::tests::TestResolver(|| Err(io::ErrorKind::NotFound.into()));
+        let resolver = ar::Dispatcher::new(Box::new(primary), Vec::new(), &[("usdz", &usdz::UsdzResolver)]).unwrap();
         let packaged = ar::ResolvedPath::new("pkg.usdz[geom/scene.usda]");
         assert_eq!(
-            absolute_path_at(&resolver, Some(&packaged), "./tex/a.png"),
+            at(&resolver, Some(&packaged), "./tex/a.png"),
             "pkg.usdz[geom/tex/a.png]"
         );
         let package = ar::ResolvedPath::new("pkg.usdz");
-        assert_eq!(
-            absolute_path_at(&resolver, Some(&package), "./tex/a.png"),
-            "pkg.usdz[tex/a.png]"
-        );
+        assert_eq!(at(&resolver, Some(&package), "./tex/a.png"), "pkg.usdz[tex/a.png]");
         // A package nested in a package is a package too, not a layer inside
         // the outer one.
         let nested = ar::ResolvedPath::new("outer.usdz[inner.usdz]");
         assert_eq!(
-            absolute_path_at(&resolver, Some(&nested), "./tex/a.png"),
+            at(&resolver, Some(&nested), "./tex/a.png"),
             "outer.usdz[inner.usdz[tex/a.png]]"
         );
     }
@@ -361,11 +390,16 @@ mod tests {
         /// resolves only the URIs it owns.
         struct Web;
         impl ar::Resolver for Web {
-            fn create_identifier(&self, asset_path: &str, _anchor: Option<&ar::ResolvedPath>) -> String {
+            fn create_identifier(
+                &self,
+                asset_path: &str,
+                _anchor: Option<&ar::ResolvedPath>,
+                _context: &ar::ResolverContext,
+            ) -> String {
                 asset_path.to_owned()
             }
-            fn resolve(&self, asset_path: &str) -> Option<ar::ResolvedPath> {
-                ar::is_uri(self, asset_path).then(|| ar::ResolvedPath::new(asset_path))
+            fn resolve(&self, asset_path: &str, _context: &ar::ResolverContext) -> Option<ar::ResolvedPath> {
+                self.is_uri(asset_path).then(|| ar::ResolvedPath::new(asset_path))
             }
             fn resolve_for_new_asset(&self, _asset_path: &str) -> Option<ar::ResolvedPath> {
                 None
@@ -376,19 +410,20 @@ mod tests {
             fn uri_schemes(&self) -> &[&str] {
                 &["https"]
             }
+
+            fn open_asset_for_write(&self, _resolved_path: &ar::ResolvedPath) -> io::Result<Box<dyn ar::AssetWrite>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
         }
 
         let packaged = ar::ResolvedPath::new("pkg.usdz[dir/root.usda]");
-        let uri = absolute_path_at(&Web, Some(&packaged), "HTTPS://host/tex.png");
+        let uri = at(&Web, Some(&packaged), "HTTPS://host/tex.png");
         assert_eq!(uri, "HTTPS://host/tex.png");
-        assert!(ar::Resolver::resolve(&Web, &uri).is_some());
-        assert_eq!(
-            absolute_path_at(&Web, Some(&packaged), "./tex.png"),
-            "pkg.usdz[dir/tex.png]"
-        );
+        assert!(ar::Resolver::resolve(&Web, &uri, ar::ResolverContext::empty()).is_some());
+        assert_eq!(at(&Web, Some(&packaged), "./tex.png"), "pkg.usdz[dir/tex.png]");
         assert!(
-            !ar::is_uri(&ar::DefaultResolver::new(), "https://host/tex.png"),
-            "the default resolver handles no URI scheme"
+            !ar::Resolver::is_uri(&ar::DefaultResolver::new(), "https://host/tex.png"),
+            "the default resolver does not handle `https`"
         );
     }
 }

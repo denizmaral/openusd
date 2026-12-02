@@ -387,9 +387,9 @@ mod tests {
             .create_curve_vertex_counts_attr()?
             .set_at(vec![4, 4, 4], usd::TimeCode::new(1.0))?;
         let both = BasisCurves::define(&stage, "/Both")?;
-        both.create_curve_vertex_counts_attr()?
-            .set(vec![4, 4, 4, 4])?
-            .set_at(vec![4, 4, 4, 4, 4], usd::TimeCode::new(1.0))?;
+        let attr = both.create_curve_vertex_counts_attr()?;
+        attr.set(vec![4, 4, 4, 4])?;
+        attr.set_at(vec![4, 4, 4, 4, 4], usd::TimeCode::new(1.0))?;
 
         for (schema, earliest, default) in [
             (&unset, 0, 0),
@@ -488,7 +488,7 @@ mod tests {
         assert_eq!(curves.widths_interpolation()?, Interpolation::Vertex);
 
         curves.create_widths_attr()?.set(vec![1.0_f32])?;
-        let commits = crate::tests::commits(&stage);
+        let (commits, _sink) = crate::tests::commits(&stage);
         curves.set_normals_interpolation(Interpolation::Uniform)?;
         curves.set_widths_interpolation(Interpolation::Constant)?;
         assert_eq!(commits.get(), 2);

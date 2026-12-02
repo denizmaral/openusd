@@ -13,8 +13,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::usd::{Attribute, Prim, PrimPredicate, PrimStatus, SpecSite, Stage};
-use crate::{Result, pcp, sdf, tf, vt};
+use crate::usd::{
+    Attribute, DefProperty, Prim, PrimDefinition, PrimPredicate, PrimStatus, PrimTypeInfo, SpecSite, Stage,
+};
+use crate::{Result, pcp, sdf, tf, ts, vt};
 
 /// Fields flattening does not copy.
 ///
@@ -43,6 +45,7 @@ const NOT_COPIED: &[sdf::FieldKey] = &[
     sdf::FieldKey::ApiSchemas,
     sdf::FieldKey::Default,
     sdf::FieldKey::TimeSamples,
+    sdf::FieldKey::Spline,
     sdf::FieldKey::TargetPaths,
     sdf::FieldKey::ConnectionPaths,
     sdf::FieldKey::Variability,
@@ -50,6 +53,10 @@ const NOT_COPIED: &[sdf::FieldKey] = &[
     sdf::FieldKey::Clips,
     sdf::FieldKey::ClipSets,
 ];
+
+/// How many properties of a prim are read under one composition borrow,
+/// which bounds the reads held before they are written.
+const PROPERTY_BATCH: usize = 64;
 
 /// Fields the layer stack owned, which only its pseudo-root could carry.
 const STACK_FIELDS: &[sdf::FieldKey] = &[
@@ -122,10 +129,24 @@ impl Stage {
         let active = PrimPredicate::new(PrimStatus::ACTIVE, PrimStatus::empty());
         let prototypes = Prototypes::name(self)?;
 
+        // Each parent's `primChildren`, in the order the walks write its
+        // children, written once both walks are done.
+        let mut children: sdf::PathMap<Vec<tf::Token>> = sdf::PathMap::default();
+        let mut list = |dest: &sdf::Path| {
+            let (Some(parent), Some(name)) = (dest.parent(), dest.name()) else {
+                unreachable!("a prim path below the root has a parent and a name");
+            };
+            children.entry(parent).or_default().push(name.into());
+        };
+
         // The prototypes go first, grouped at the top of the layer as C++
         // writes them.
         // TODO(rayon): each prototype's subtree, and each prim of the main
-        // walk, is written independently of every other.
+        // walk, is written independently of every other, and the child lists
+        // are written once both walks are done, so the order specs land in
+        // does not matter. The composed reads need `Stage` shared across
+        // threads, which its caches' cells prevent; with them split out, each
+        // worker would read its prims into spec batches one thread inserts.
         for (prototype, flattened) in &prototypes.flattened {
             for prim in self.prim(prototype)?.filtered_subtree(active)? {
                 let prim = prim?;
@@ -134,11 +155,21 @@ impl Stage {
                     .replace_prefix(prototype, flattened)
                     .expect("a prim of the prototype's subtree");
                 write_prim(&mut data, &prim, &dest, &prototypes, assets)?;
+                list(&dest);
             }
         }
         for prim in self.prim(&root)?.filtered_descendants(active)? {
             let prim = prim?;
             write_prim(&mut data, &prim, prim.path(), &prototypes, assets)?;
+            list(prim.path());
+        }
+        for (parent, names) in children {
+            sdf::AbstractData::set_field(
+                &mut data,
+                &parent,
+                sdf::ChildrenKey::PrimChildren.as_str(),
+                vt::Value::TokenVec(names),
+            );
         }
 
         let tag = format!("flattened {}", self.root_layer().identifier());
@@ -203,7 +234,8 @@ impl Prototypes {
 
 /// Writes one composed prim, and every property it carries, at `dest`.
 /// `prototypes` names the root each instance refers to and translates the
-/// targets and connections.
+/// targets and connections. The caller lists `dest` in its parent's
+/// `primChildren`.
 fn write_prim(
     data: &mut dyn sdf::AbstractData,
     prim: &Prim,
@@ -215,7 +247,7 @@ fn write_prim(
     // A spec starts as an `over`, as C++ creates it, and takes the composed
     // specifier with the other fields its sites author.
     let type_name = prim.type_name()?.unwrap_or_default();
-    sdf::PrimSpec::new(data, dest, sdf::Specifier::Over, type_name.as_str())?;
+    sdf::declare_prim(data, dest, sdf::Specifier::Over, type_name.as_str());
     write_fields(
         data,
         dest,
@@ -235,11 +267,8 @@ fn write_prim(
     }
 
     // An instance refers to its prototype, which holds its contents. C++
-    // adds the reference to the legacy `add` list.
-    // TODO(perf): `Prim::prototype` registers the instance again to answer.
-    // Each prototype's `Prim::instances`, read once, would answer every
-    // instance from one map.
-    // A stage with no prototype has no instance to ask about.
+    // adds the reference to the legacy `add` list. A stage with no prototype
+    // has no instance to ask about.
     if !prototypes.flattened.is_empty()
         && let Some(prototype) = prim.prototype()?
     {
@@ -259,8 +288,30 @@ fn write_prim(
     // its attributes.
     let path = prim.path();
     let clips = stage.masked_opinions(path, |g, cache| cache.prim_may_have_clips(g, path))?;
-    for name in written_properties(prim, clips)? {
-        write_property(data, prim, dest, &name, clips, prototypes, assets)?;
+    let names = written_properties(prim, clips)?;
+    // Loading a clip layer for an attribute's samples runs user code, which
+    // may edit a layer. Where clips reach the prim, each property is read
+    // once the one before it is written.
+    let batch = match clips {
+        true => 1,
+        false => PROPERTY_BATCH,
+    };
+    let mut properties = Vec::new();
+    for names in names.chunks(batch) {
+        let schema = stage.prim_type_info_composed(path)?;
+        let reads = read_properties(prim, names, &schema, clips, assets)?;
+        for (name, reads) in names.iter().zip(reads) {
+            if write_property(data, prim, dest, name, &schema, reads, clips, prototypes, assets)? {
+                properties.push(name.clone());
+            }
+        }
+    }
+    if !properties.is_empty() {
+        data.set_field(
+            dest,
+            sdf::ChildrenKey::PropertyChildren.as_str(),
+            vt::Value::TokenVec(properties),
+        );
     }
     Ok(())
 }
@@ -288,53 +339,285 @@ fn written_properties(prim: &Prim, clips: bool) -> Result<Vec<tf::Token>> {
     Ok(names)
 }
 
-/// Writes one composed property of `prim`, which is written at `dest`: its
-/// declaration, the fields around it, and what it holds. `clips` is whether
-/// clip metadata reaches the prim.
+/// What composition gives one property of a prim, read with the prim's
+/// other properties ([`read_properties`]). A prim the stage's population does
+/// not reach, or a prototype root, reads as nothing at all.
+#[derive(Default)]
+struct Reads {
+    /// The type of its strongest spec.
+    spec_type: Option<sdf::SpecType>,
+    /// Which value opinions the specs hold.
+    values: Values,
+    /// The composed `typeName`, `variability` and `custom`, each read where
+    /// a spec authors it and the property's schema leaves it to composition.
+    type_name: Option<tf::Token>,
+    variability: Option<sdf::Variability>,
+    custom: Option<bool>,
+    /// The other fields, as [`spec_fields`] keeps them.
+    fields: Vec<(String, vt::Value)>,
+    /// The composed `default`, where a spec holds one and no clip metadata
+    /// reaches the prim, before the schema tier closes it.
+    default: Option<pcp::TimedValue>,
+    /// The composed samples, where the strongest value opinion is a sample
+    /// map and no clip metadata reaches the prim.
+    samples: Option<sdf::TimeSampleMap>,
+    /// The composed connections of an attribute, or targets of a
+    /// relationship.
+    paths: Vec<sdf::Path>,
+}
+
+/// Which value opinions the specs of an attribute hold, strongest first.
+///
+/// The strongest spec holding samples, a spline or a `default` answers at a
+/// numeric time, and there are samples to write where it holds samples. The
+/// specs are looked at down to the strongest `default`.
+#[derive(Default, Clone, Copy)]
+struct Values {
+    /// Whether the strongest value opinion at a numeric time is a sample
+    /// map.
+    samples_win: bool,
+    /// Whether a spec holds a `default`.
+    default: bool,
+    /// Whether a spec holds a spline.
+    spline: bool,
+}
+
+impl Values {
+    /// The value opinions `specs` hold.
+    fn of(specs: &[pcp::OutlinedFields]) -> Self {
+        let mut values = Self::default();
+        let mut numeric_found = false;
+        for spec in specs {
+            let has_samples = spec.has(sdf::FieldKey::TimeSamples);
+            let has_spline = spec.has(sdf::FieldKey::Spline);
+            let has_default = spec.has(sdf::FieldKey::Default);
+            values.default |= has_default;
+            values.spline |= has_spline;
+            if !numeric_found && (has_samples || has_spline || has_default) {
+                numeric_found = true;
+                values.samples_win = has_samples;
+            }
+            if numeric_found && has_default {
+                break;
+            }
+        }
+        values
+    }
+}
+
+/// Reads what composition gives each property of `prim` in `names`, in
+/// order, under one composition borrow. `schema` is the prim's, and `clips`
+/// is whether clip metadata reaches it, in which case the samples are left
+/// for [`held`] to read and the `default` for [`write_property`] to read
+/// after it.
+fn read_properties(
+    prim: &Prim,
+    names: &[tf::Token],
+    schema: &PrimTypeInfo,
+    clips: bool,
+    assets: pcp::AssetMode,
+) -> Result<Vec<Reads>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stage = prim.stage();
+    let sources = names
+        .iter()
+        .map(|name| prim.path().append_property(name.as_str()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let interp = stage.interpolation();
+    let reads = stage.masked_opinions(prim.path(), |g, c| {
+        let indexed = c.composing_prim(g, prim.path())?;
+        let reads = names
+            .iter()
+            .zip(&sources)
+            .map(|(name, source)| read_property(g, c, &indexed, schema, name, source, clips, assets, &interp));
+        reads.collect::<Result<Vec<_>, _>>().map(Some)
+    })?;
+    // A prim the population does not reach reads as nothing, and its
+    // properties are what its schema alone declares.
+    Ok(reads.unwrap_or_else(|| names.iter().map(|_| Reads::default()).collect()))
+}
+
+/// The composed reads [`write_property`] writes the property at `source`
+/// from, `name` on a prim whose schema is `schema` and which `prim`
+/// composes. A read is skipped where no spec authors the field it would
+/// compose, which then composes to nothing.
+#[allow(clippy::too_many_arguments)] // The prim's shared reads, passed down whole.
+fn read_property(
+    g: &pcp::LayerView<'_>,
+    c: &mut pcp::IndexCache,
+    prim: &pcp::IndexedPrim,
+    schema: &PrimTypeInfo,
+    name: &tf::Token,
+    source: &sdf::Path,
+    clips: bool,
+    assets: pcp::AssetMode,
+    interp: &dyn pcp::Interp,
+) -> Result<Reads, pcp::QueryError> {
+    let suffix = source.property_suffix();
+    let declared = schema.prim_definition().property(name);
+    let declared_type = declared.as_ref().map(|property| property.spec_type());
+    let composed_type = declared_type_name(declared.as_ref()).is_none();
+    // A schema that declares the property declares its variability, and
+    // makes it no custom property.
+    let undeclared = declared.is_none();
+    // The declaration fields composition answers for, judged by the kind
+    // the schema declares. Where the specs author the other kind, a field
+    // that kind needs beyond these is read on its own.
+    let folds = pcp::OutlinedFields::default()
+        .with(sdf::FieldKey::TypeName, composed_type)
+        .with(
+            sdf::FieldKey::Variability,
+            undeclared || declared_type == Some(sdf::SpecType::Relationship),
+        )
+        .with(sdf::FieldKey::Custom, undeclared);
+    let outline = c.property_outline(g, prim, suffix, folds)?;
+    // A declared attribute no layer authors, which a value clip set owns,
+    // takes the spec type its schema declares.
+    let spec_type = outline.spec_type.or(declared_type);
+    if !matches!(spec_type, Some(sdf::SpecType::Attribute | sdf::SpecType::Relationship)) {
+        return Ok(Reads {
+            spec_type: outline.spec_type,
+            ..Reads::default()
+        });
+    }
+    let authored = outline.authored;
+    let values = Values::of(&outline.specs);
+    let mut reads = Reads {
+        spec_type: outline.spec_type,
+        values,
+        fields: spec_fields(outline.fields, &[], |key| {
+            c.field_in(g, prim, Some(suffix), key, assets)
+        })?,
+        ..Reads::default()
+    };
+    if undeclared {
+        reads.custom = cast_custom(outline.custom?);
+    }
+    // A composed `variability` that is no variability, a block the spec that
+    // answers stores, is refused as C++ `SdfSpec::SetInfo` refuses it, which
+    // leaves the flattened spec `varying`.
+    if spec_type == Some(sdf::SpecType::Relationship) {
+        let variability = sdf::FieldKey::Variability;
+        let composed = match (folds.has(variability), authored.has(variability)) {
+            (true, _) => outline.variability?,
+            (false, true) => c.field_in(g, prim, Some(suffix), variability.as_str(), pcp::AssetMode::Resolve)?,
+            (false, false) => None,
+        };
+        reads.variability = composed.and_then(vt::Value::try_as_variability);
+        if authored.has(sdf::FieldKey::TargetPaths) {
+            reads.paths = c.relationship_targets(g, source)?;
+        }
+        return Ok(reads);
+    }
+
+    if composed_type {
+        // A strongest opinion that holds no token composes to no token
+        // either, as a field read composes it.
+        reads.type_name = outline.type_name?.and_then(vt::Value::try_as_token);
+    }
+    if undeclared {
+        reads.variability = outline.variability?.and_then(vt::Value::try_as_variability);
+    }
+    if reads.values.default && !clips {
+        let read = pcp::ValueRead {
+            assets,
+            ..pcp::ValueRead::default()
+        };
+        reads.default = Some(c.value_in(g, prim, suffix, None, interp, read)?);
+    }
+    // TODO(perf): `time_samples`, `connection_paths` and
+    // `relationship_targets` take the property's path, and each looks up the
+    // prim's index again. Forms that take `prim` would skip the lookup.
+    if reads.values.samples_win && !clips {
+        reads.samples = c.time_samples(g, source, assets, true)?;
+    }
+    if authored.has(sdf::FieldKey::ConnectionPaths) {
+        reads.paths = c.connection_paths(g, source)?;
+    }
+    Ok(reads)
+}
+
+/// The `custom` a flattened spec states for the composed `custom` metadata
+/// `composed`, cast to a bool as C++ `SdfSpec::SetInfo` casts the value it
+/// sets: a nonzero number is `true`. A value that does not cast, a block
+/// included, is refused, which leaves the flattened spec not custom.
+fn cast_custom(composed: Option<vt::Value>) -> Option<bool> {
+    composed?
+        .coerce_to_kind(vt::ValueKind::Bool)
+        .ok()
+        .and_then(vt::Value::try_as_bool)
+}
+
+/// The type the schema declares for a property, where it declares the
+/// property, as `declared`, and a type for it.
+fn declared_type_name<'a>(declared: Option<&DefProperty<'a>>) -> Option<&'a vt::Value> {
+    declared.and_then(|property| property.field(sdf::FieldKey::TypeName.as_str()))
+}
+
+/// The variability the prim definition declares for the property `name`,
+/// where it declares the property at all.
+fn declared_variability(definition: &PrimDefinition, name: &tf::Token) -> Option<sdf::Variability> {
+    match definition.has_property(name) {
+        true => definition.property(name).map(|property| property.variability()),
+        false => None,
+    }
+}
+
+/// Writes one composed property of `prim`, which is written at `dest`, from
+/// what `reads` holds of it: its declaration, the fields around it, and
+/// what it holds. `schema` is the prim's, and `clips` is whether clip
+/// metadata reaches the prim. Returns whether it wrote a spec, which the
+/// caller lists in the prim's `propertyChildren`.
+#[allow(clippy::too_many_arguments)] // The prim's shared reads, passed down whole.
 fn write_property(
     data: &mut dyn sdf::AbstractData,
     prim: &Prim,
     dest: &sdf::Path,
     name: &tf::Token,
+    schema: &PrimTypeInfo,
+    reads: Reads,
     clips: bool,
     prototypes: &Prototypes,
     assets: pcp::AssetMode,
-) -> Result<()> {
-    let stage = prim.stage();
-    let source = prim.path().append_property(name.as_str())?;
-    let path = if dest == prim.path() {
-        source.clone()
-    } else {
-        dest.append_property(name.as_str())?
-    };
-
-    let spec_type = match stage.spec_type(&source)? {
-        Some(spec_type) => Some(spec_type),
-        // A declared attribute no layer authors, which a value clip set
-        // owns.
-        None => prim.attribute(name.clone()).declared_spec_type()?,
-    };
-    match spec_type {
+) -> Result<bool> {
+    let path = dest.append_property(name.as_str())?;
+    let definition = schema.prim_definition();
+    let declared = definition.property(name);
+    let declared_type = declared.as_ref().map(|property| property.spec_type());
+    // A property a schema declares is never custom, and its reads leave
+    // `custom` unread.
+    let custom = reads.custom.unwrap_or(false);
+    // A declared attribute no layer authors, which a value clip set owns,
+    // takes the spec type its schema declares.
+    match reads.spec_type.or(declared_type) {
         Some(sdf::SpecType::Attribute) => {
             let attribute = prim.attribute(name.clone());
-            let sites = attribute.property_stack()?;
-            sdf::AttributeSpec::new(
+            // A schema that declares the attribute declares its type and
+            // variability outright.
+            let type_name = match declared_type_name(declared.as_ref()) {
+                Some(declared) => declared.clone().try_as_token(),
+                None => reads.type_name,
+            };
+            let type_name = type_name
+                .and_then(|token| sdf::ValueTypeName::find(token.as_str()))
+                .unwrap_or(sdf::ValueTypeName::TOKEN);
+            let variability = match declared_variability(definition, name) {
+                Some(declared) => declared,
+                None => reads.variability.unwrap_or_default(),
+            };
+            sdf::declare_property(
                 data,
                 &path,
-                attribute.type_name()?.unwrap_or(sdf::ValueTypeName::TOKEN),
-                attribute.variability()?.unwrap_or_default(),
-                attribute.is_custom()?,
-            )?;
-            // TODO(perf): `site_fields` and `held` each borrow the same sites'
-            // layers; one pass could read the field names and the raw samples
-            // and default before the composed reads.
-            write_fields(
-                data,
-                &path,
-                spec_fields(site_fields(&sites)?, &[], composed(stage, &source, assets))?,
+                sdf::SpecType::Attribute,
+                Some(type_name.clone()),
+                variability,
+                custom,
             );
+            write_fields(data, &path, reads.fields);
 
-            let held = held(stage, &attribute, &sites, clips, assets)?;
+            let held = held(&attribute, reads.values, reads.default, reads.samples, clips, assets)?;
             if let Some(value) = held.default {
                 data.set_field(&path, sdf::FieldKey::Default.as_str(), value);
             }
@@ -345,48 +628,36 @@ fn write_property(
                     vt::Value::TimeSamples(samples),
                 );
             }
+            if let Some(spline) = held.spline {
+                // A spline the composed type does not take is one the stage
+                // reads and no layer can declare: a stronger site redeclared
+                // the attribute.
+                // TODO: an asset path in a knot's custom data is written as
+                // its layer holds it, as C++ writes it. Anchoring it takes
+                // the flatten asset policy applied to each knot's dictionary
+                // with the site the spline was read from.
+                type_name.validate_spline(&spline).map_err(sdf::AuthoringError::from)?;
+                data.set_field(&path, sdf::FieldKey::Spline.as_str(), vt::Value::Spline(spline));
+            }
             // Connections are composed paths on the stage. Only those into a
             // prototype need translating, and an explicit list is how one
             // layer states them.
-            write_targets(
-                data,
-                &path,
-                sdf::FieldKey::ConnectionPaths,
-                attribute.connections()?,
-                prototypes,
-            );
+            write_targets(data, &path, sdf::FieldKey::ConnectionPaths, reads.paths, prototypes);
         }
         Some(sdf::SpecType::Relationship) => {
-            let relationship = prim.relationship(name.clone());
             // A relationship carries the field only where it is uniform, that
             // being the spelling `rel` and the reverse of how an attribute
             // reads, so an unauthored one is the `varying rel` a schema wrote.
-            let variability = stage
-                .field::<sdf::Variability>(&source, sdf::FieldKey::Variability.as_str())?
-                .unwrap_or_default();
-            sdf::RelationshipSpec::new(data, &path, variability, relationship.is_custom()?)?;
-            write_fields(
-                data,
-                &path,
-                spec_fields(
-                    site_fields(&relationship.property_stack()?)?,
-                    &[],
-                    composed(stage, &source, assets),
-                )?,
-            );
-            write_targets(
-                data,
-                &path,
-                sdf::FieldKey::TargetPaths,
-                relationship.targets()?,
-                prototypes,
-            );
+            let variability = reads.variability.unwrap_or_default();
+            sdf::declare_property(data, &path, sdf::SpecType::Relationship, None, variability, custom);
+            write_fields(data, &path, reads.fields);
+            write_targets(data, &path, sdf::FieldKey::TargetPaths, reads.paths, prototypes);
         }
         // A property a schema declares but nothing gives a value has nothing
         // to write; its fallback belongs to the schema, not to this layer.
-        _ => {}
+        _ => return Ok(false),
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The stage metadata a standalone layer still carries: the composed
@@ -426,11 +697,11 @@ fn site_fields(sites: &[SpecSite]) -> Result<BTreeSet<String>> {
 /// `read`, the stage's composed answer, because a per-site value is not the
 /// composed one — strongest wins, dictionaries merge, and `variability` takes
 /// the weakest opinion.
-fn spec_fields(
+fn spec_fields<E>(
     names: BTreeSet<String>,
     also_dropped: &[sdf::FieldKey],
-    read: impl Fn(&str) -> Result<Option<vt::Value>>,
-) -> Result<Vec<(String, vt::Value)>> {
+    mut read: impl FnMut(&str) -> Result<Option<vt::Value>, E>,
+) -> Result<Vec<(String, vt::Value)>, E> {
     let mut fields = Vec::with_capacity(names.len());
     for name in names {
         if !copied(&name, also_dropped) {
@@ -454,94 +725,83 @@ fn composed<'a>(
 }
 
 /// What an attribute holds, as the one site that answers for it.
-#[derive(Default)]
 struct Held {
     default: Option<vt::Value>,
     samples: Option<sdf::TimeSampleMap>,
+    /// The spline that answers at a numeric time, in stage time (C++
+    /// `UsdStage::Flatten` writes the spline a resolve info names).
+    spline: Option<ts::Spline>,
 }
 
-/// What an attribute holds, from the sites that answer for it.
+/// What an attribute holds, from the specs that answer for it.
 ///
 /// The two opinions resolve by different walks, so they are asked for
-/// separately. A numeric time takes the strongest site holding either, and
-/// reads its samples — so a stronger `default` hides weaker samples entirely.
+/// separately. A numeric time takes the strongest site holding samples, a
+/// spline or a `default`, and reads its samples — so a stronger `default` or
+/// spline hides weaker samples entirely.
 /// The default time skips samples altogether, so the strongest `default` is
 /// the answer wherever it sits, even under a site whose samples won above.
 /// Writing both is what lets one layer answer the way the stage did.
 ///
-/// Each is then taken from composition rather than from the layer, since
+/// Each is taken from composition rather than from the layer, since
 /// composition is what applies a layer offset to a time code, maps a path
-/// expression into stage namespace, and anchors an asset path. The authored
-/// value is the fallback for the one case composition reports nothing: a
-/// block, which resolves to no value and would otherwise be lost along with
-/// the weaker opinion it hides.
+/// expression into stage namespace, and anchors an asset path. A `default`
+/// that resolves to no value is written as a block, which hides the weaker
+/// opinions as the stage did, and the samples keep their blocks (C++
+/// `UsdStage::Flatten` writes `SdfValueBlock` where `Get` fails).
 ///
-/// `clips` is whether clip metadata reaches the attribute's prim. Where a
+/// `values` says which value opinions the specs hold, and `default` and
+/// `samples` are the composed ones [`read_property`] read. `clips` is whether
+/// clip metadata reaches the attribute's prim, whose `default` and samples
+/// are read here instead, each by a read that may load a clip layer. Where a
 /// clip set owns the attribute, the samples are what the set supplies, and a
-/// block where it supplies nothing (C++ names the set the source either
-/// way).
-fn held(stage: &Stage, attribute: &Attribute, sites: &[SpecSite], clips: bool, assets: pcp::AssetMode) -> Result<Held> {
+/// block where it supplies nothing (C++ names the set the source either way).
+fn held(
+    attribute: &Attribute,
+    values: Values,
+    default: Option<pcp::TimedValue>,
+    samples: Option<sdf::TimeSampleMap>,
+    clips: bool,
+    assets: pcp::AssetMode,
+) -> Result<Held> {
     // TODO(perf): the resolve walk answers whether a clip set owns the
-    // attribute, which the composed reads below walk the sites again to learn.
+    // attribute, which the composed reads walk the sites again to learn.
     let clips_own = clips && attribute.resolve_info()?.clips_own();
-    // The sites' layers are borrowed for these reads alone.
-    // TODO(perf): the raw samples and default are copied for every attribute
-    // and used only when composition reports none; noting which site holds
-    // them and reading the raw value only then would spare the copies.
-    let (raw_samples, raw_default) = {
-        // The strongest site holding either field answers for the samples, and
-        // the strongest holding a `default` for the default. Presence is read
-        // without copying a field, as a sample map is expensive to clone.
-        let (mut samples, mut default) = (None, None);
-        let (mut numeric_found, mut default_found) = (false, false);
-        for site in sites {
-            let layer = site.layer.try_borrow()?;
-            let data = layer.data();
-            let has_samples = data.has_field(&site.path, sdf::FieldKey::TimeSamples.as_str());
-            let has_default = data.has_field(&site.path, sdf::FieldKey::Default.as_str());
-            if !numeric_found && (has_samples || has_default) {
-                numeric_found = true;
-                samples = authored(&layer, site, sdf::FieldKey::TimeSamples)
-                    .and_then(|value| value.try_as_time_samples())
-                    .map(|samples| (site, samples));
-            }
-            if !default_found && has_default {
-                default_found = true;
-                default = authored(&layer, site, sdf::FieldKey::Default);
-            }
-            if numeric_found && default_found {
-                break;
-            }
-        }
-        (samples, default)
-    };
-
-    let samples = match raw_samples {
+    let samples = match clips_own {
         // A clip set that owns the attribute answers for the samples instead.
-        _ if clips_own => Some(clip_samples(attribute, assets)?),
-        Some((site, mut raw)) => {
-            site.offset.apply_to_samples(&mut raw);
-            // The composed map is what a read would use, and is retimed the
-            // same way; the authored one answers only when every sample is a
-            // block, which resolves to nothing and reports no map at all.
-            Some(stage.time_samples_with(attribute.path(), assets)?.unwrap_or(raw))
-        }
-        None => None,
+        true => Some(clip_samples(attribute, assets)?),
+        false if clips && values.samples_win => attribute.stage().time_samples_with(attribute.path(), assets, true)?,
+        false => samples,
     };
 
-    let default = match raw_default {
-        Some(raw) => Some(attribute.value_with(None, assets)?.unwrap_or(raw)),
+    let default = match default {
+        Some(value) => Some(attribute.finish_composition(value)?),
+        None if clips && values.default => Some(attribute.value_with(None, assets)?),
         None => None,
+    }
+    .map(|value| value.unwrap_or(vt::Value::ValueBlock));
+
+    // Whether a spline answers is the resolve walk's to say: a site's empty
+    // sample map does not hide its spline. The walk is asked only where a
+    // site holds a spline at all.
+    let spline = match values.spline && !clips_own {
+        true => attribute.spline()?,
+        false => None,
     };
 
-    Ok(Held { default, samples })
+    Ok(Held {
+        default,
+        samples,
+        spline,
+    })
 }
 
 /// The samples a value-clip set supplies for `attribute`, baked into one map
 /// (C++ `_TimeSampleMapResolver::ProcessClips`): at each time the set lists,
 /// the value the stage reads there, and a block where it reads none.
-// TODO(perf): each time resolves the attribute afresh; the clip set, queried
-// once per time, would answer them all.
+// TODO(perf): each time resolves the attribute afresh, and copies the sample
+// it decoded out of the clip. The clip set, queried once for every time,
+// would answer them all and move each decoded sample into the map.
 fn clip_samples(attribute: &Attribute, assets: pcp::AssetMode) -> Result<sdf::TimeSampleMap> {
     attribute
         .time_sample_times()?
@@ -551,12 +811,6 @@ fn clip_samples(attribute: &Attribute, assets: pcp::AssetMode) -> Result<sdf::Ti
             Ok((time, value.unwrap_or(vt::Value::ValueBlock)))
         })
         .collect()
-}
-
-/// One field as a single site authored it.
-fn authored(layer: &sdf::Layer, site: &SpecSite, key: sdf::FieldKey) -> Option<vt::Value> {
-    let value = layer.data().try_field(&site.path, key.as_str()).ok()??;
-    Some(value.into_owned())
 }
 
 /// Whether a field is one flattening writes down rather than resolves away.
@@ -597,6 +851,7 @@ mod tests {
     use std::path::Path as FsPath;
 
     use super::*;
+    use crate::usd::Property;
     use crate::usd::stage::tests::MakeStage;
     use crate::{pcp, usd};
 
@@ -761,6 +1016,388 @@ mod tests {
             None,
             "varying is what an absent field means"
         );
+    }
+
+    /// A block in `variability` or `custom` is no opinion: the weakest
+    /// variability under it still wins, and a `true` under it still makes
+    /// the attribute custom, read on the stage and flattened alike.
+    #[test]
+    fn declaration_block_skipped() -> Result<()> {
+        let opinion = |name: &str, sublayers: &[&str], variability: vt::Value, custom: vt::Value| {
+            layer(name, |data| {
+                if !sublayers.is_empty() {
+                    let sublayers = sublayers.iter().map(|&sublayer| sublayer.to_owned()).collect();
+                    data.set_field(
+                        &sdf::Path::abs_root(),
+                        sdf::FieldKey::SubLayers.as_str(),
+                        vt::Value::StringVec(sublayers),
+                    );
+                }
+                sdf::PrimSpec::new(data, "/Prim", sdf::Specifier::Def, "").expect("prim");
+                sdf::AttributeSpec::new(
+                    data,
+                    "/Prim.x",
+                    sdf::ValueTypeName::DOUBLE,
+                    sdf::Variability::Varying,
+                    false,
+                )
+                .expect("attribute");
+                let path = sdf::Path::new("/Prim.x").expect("path");
+                data.set_field(&path, sdf::FieldKey::Variability.as_str(), variability);
+                data.set_field(&path, sdf::FieldKey::Custom.as_str(), custom);
+            })
+        };
+        let stage = Stage::builder().make_stage(
+            vec![
+                opinion(
+                    "strong.usda",
+                    &["block.usda", "weak.usda"],
+                    vt::Value::Variability(sdf::Variability::Uniform),
+                    vt::Value::Bool(false),
+                ),
+                opinion("block.usda", &[], vt::Value::ValueBlock, vt::Value::ValueBlock),
+                opinion(
+                    "weak.usda",
+                    &[],
+                    vt::Value::Variability(sdf::Variability::Varying),
+                    vt::Value::Bool(true),
+                ),
+            ],
+            0,
+            pcp::Diagnostics::default(),
+        );
+
+        let attribute = stage.attribute("/Prim.x")?;
+        assert_eq!(attribute.variability()?, Some(sdf::Variability::Varying));
+        assert!(attribute.is_custom()?);
+
+        let flattened = stage.flatten()?;
+        let spec = flattened.attribute("/Prim.x")?.expect("the attribute");
+        assert_eq!(
+            spec.get::<sdf::Variability>(sdf::FieldKey::Variability.as_str())
+                .unwrap_or_default(),
+            sdf::Variability::Varying
+        );
+        assert_eq!(spec.get::<bool>(sdf::FieldKey::Custom.as_str()), Some(true));
+        Ok(())
+    }
+
+    /// A stage whose `/Prim.x` is a property of `kind` with one spec per
+    /// entry of `opinions`, strongest first, each storing its `field` or,
+    /// where `None`, none. The layer `broken` names fails to decode `field`.
+    fn property_stage(
+        kind: sdf::SpecType,
+        field: sdf::FieldKey,
+        opinions: &[Option<vt::Value>],
+        broken: Option<usize>,
+    ) -> Stage {
+        let names: Vec<String> = (0..opinions.len()).map(|i| format!("layer{i}.usda")).collect();
+        let author = |i: usize, data: &mut dyn sdf::AbstractData| {
+            if i == 0 && names.len() > 1 {
+                data.set_field(
+                    &sdf::Path::abs_root(),
+                    sdf::FieldKey::SubLayers.as_str(),
+                    vt::Value::StringVec(names[1..].to_vec()),
+                );
+            }
+            sdf::PrimSpec::new(data, "/Prim", sdf::Specifier::Def, "").expect("prim");
+            match kind {
+                sdf::SpecType::Relationship => {
+                    sdf::RelationshipSpec::new(data, "/Prim.x", sdf::Variability::Varying, false)
+                        .expect("relationship");
+                }
+                _ => {
+                    sdf::AttributeSpec::new(
+                        data,
+                        "/Prim.x",
+                        sdf::ValueTypeName::DOUBLE,
+                        sdf::Variability::Varying,
+                        false,
+                    )
+                    .expect("attribute");
+                }
+            }
+            let path = sdf::Path::new("/Prim.x").expect("path");
+            match &opinions[i] {
+                Some(value) => data.set_field(&path, field.as_str(), value.clone()),
+                None => data.erase_field(&path, field.as_str()),
+            }
+        };
+        let layers = (0..opinions.len())
+            .map(|i| {
+                if broken != Some(i) {
+                    return layer(&names[i], |data| author(i, data));
+                }
+                let mut data = sdf::Data::rooted();
+                author(i, &mut data);
+                let broken = crate::sdf::layer::tests::Broken {
+                    data,
+                    field: field.as_str(),
+                };
+                sdf::Layer::new(names[i].clone(), Box::new(broken))
+            })
+            .collect();
+        Stage::builder().make_stage(layers, 0, pcp::Diagnostics::default())
+    }
+
+    /// The `key` the flattened `/Prim.x` stores.
+    fn flattened_field(stage: &Stage, key: sdf::FieldKey) -> Result<Option<vt::Value>> {
+        let flattened = stage.flatten()?;
+        let path = sdf::Path::new("/Prim.x")?;
+        let data = flattened.data();
+        assert!(data.spec_type(&path).is_some(), "the flattened property");
+        Ok(data.try_field(&path, key.as_str())?.map(|value| value.into_owned()))
+    }
+
+    /// The variability the flattened `/Prim.x` stores, `varying` where it
+    /// stores none.
+    fn flattened_variability(stage: &Stage) -> Result<sdf::Variability> {
+        Ok(
+            flattened_field(stage, sdf::FieldKey::Variability)?.map_or(sdf::Variability::Varying, |value| {
+                value.try_as_variability().expect("a variability")
+            }),
+        )
+    }
+
+    const UNIFORM: Option<vt::Value> = Some(vt::Value::Variability(sdf::Variability::Uniform));
+    const BLOCK: Option<vt::Value> = Some(vt::Value::ValueBlock);
+
+    /// An attribute's variability is its weakest spec's, and a spec that
+    /// stores none is `varying` (C++ `_GetAttrVariabilityImpl` over
+    /// `SdfLayer::HasField`, which answers a required field's fallback).
+    #[test]
+    fn attr_weakest_spec() -> Result<()> {
+        let stage = property_stage(
+            sdf::SpecType::Attribute,
+            sdf::FieldKey::Variability,
+            &[UNIFORM, None],
+            None,
+        );
+        let attribute = stage.attribute("/Prim.x")?;
+        assert_eq!(attribute.variability()?, Some(sdf::Variability::Varying));
+        assert_eq!(
+            attribute.metadata::<sdf::Variability>(sdf::FieldKey::Variability.as_str())?,
+            Some(sdf::Variability::Varying)
+        );
+        assert_eq!(flattened_variability(&stage)?, sdf::Variability::Varying);
+
+        let stage = property_stage(
+            sdf::SpecType::Attribute,
+            sdf::FieldKey::Variability,
+            &[None, UNIFORM],
+            None,
+        );
+        assert_eq!(
+            stage.attribute("/Prim.x")?.variability()?,
+            Some(sdf::Variability::Uniform)
+        );
+        assert_eq!(flattened_variability(&stage)?, sdf::Variability::Uniform);
+        Ok(())
+    }
+
+    /// A relationship's variability is its strongest spec's, as any other
+    /// metadata field's is, and a spec that stores none is `varying`.
+    #[test]
+    fn rel_strongest_spec() -> Result<()> {
+        let field = sdf::FieldKey::Variability.as_str();
+        let stage = property_stage(
+            sdf::SpecType::Relationship,
+            sdf::FieldKey::Variability,
+            &[None, UNIFORM],
+            None,
+        );
+        let relationship = stage.relationship("/Prim.x")?;
+        assert_eq!(
+            relationship.metadata::<sdf::Variability>(field)?,
+            Some(sdf::Variability::Varying)
+        );
+        assert_eq!(flattened_variability(&stage)?, sdf::Variability::Varying);
+
+        let stage = property_stage(
+            sdf::SpecType::Relationship,
+            sdf::FieldKey::Variability,
+            &[UNIFORM, None],
+            None,
+        );
+        let relationship = stage.relationship("/Prim.x")?;
+        assert_eq!(
+            relationship.metadata::<sdf::Variability>(field)?,
+            Some(sdf::Variability::Uniform)
+        );
+        assert_eq!(flattened_variability(&stage)?, sdf::Variability::Uniform);
+        Ok(())
+    }
+
+    /// A block the answering spec stores is the metadata value as stored.
+    /// The typed attribute read passes over it, to `varying` where every spec
+    /// stores one, and flattening refuses it as C++ `SetInfo` does, which
+    /// leaves the flattened spec `varying`.
+    #[test]
+    fn winning_block() -> Result<()> {
+        let field = sdf::FieldKey::Variability.as_str();
+        let stage = property_stage(
+            sdf::SpecType::Attribute,
+            sdf::FieldKey::Variability,
+            &[UNIFORM, BLOCK],
+            None,
+        );
+        let attribute = stage.attribute("/Prim.x")?;
+        assert_eq!(attribute.variability()?, Some(sdf::Variability::Uniform));
+        assert_eq!(attribute.metadata::<vt::Value>(field)?, BLOCK);
+        assert_eq!(attribute.metadata::<sdf::Variability>(field)?, None);
+        assert_eq!(flattened_variability(&stage)?, sdf::Variability::Varying);
+
+        let stage = property_stage(
+            sdf::SpecType::Attribute,
+            sdf::FieldKey::Variability,
+            &[BLOCK, BLOCK],
+            None,
+        );
+        let attribute = stage.attribute("/Prim.x")?;
+        assert_eq!(attribute.variability()?, Some(sdf::Variability::Varying));
+        assert_eq!(attribute.metadata::<vt::Value>(field)?, BLOCK);
+
+        let stage = property_stage(
+            sdf::SpecType::Relationship,
+            sdf::FieldKey::Variability,
+            &[BLOCK, UNIFORM],
+            None,
+        );
+        assert_eq!(stage.relationship("/Prim.x")?.metadata::<vt::Value>(field)?, BLOCK);
+        assert_eq!(stage.field::<sdf::Variability>("/Prim.x", field)?, None);
+        assert_eq!(flattened_variability(&stage)?, sdf::Variability::Varying);
+        Ok(())
+    }
+
+    /// The `custom` the flattened `/Prim.x` stores, `false` where it stores
+    /// none.
+    fn flattened_custom(stage: &Stage) -> Result<bool> {
+        Ok(flattened_field(stage, sdf::FieldKey::Custom)?.is_some_and(|value| value.try_as_bool().expect("a bool")))
+    }
+
+    /// The `custom` metadata of the property `/Prim.x` of `kind` on `stage`.
+    fn custom_metadata<T>(stage: &Stage, kind: sdf::SpecType) -> Result<Option<T>>
+    where
+        T: TryFrom<vt::Value>,
+        T::Error: Into<crate::Error>,
+    {
+        let field = sdf::FieldKey::Custom.as_str();
+        match kind {
+            sdf::SpecType::Attribute => stage.attribute("/Prim.x")?.metadata(field),
+            _ => stage.relationship("/Prim.x")?.metadata(field),
+        }
+    }
+
+    const TRUE: Option<vt::Value> = Some(vt::Value::Bool(true));
+    const FALSE: Option<vt::Value> = Some(vt::Value::Bool(false));
+
+    /// `is_custom` and the field read are `true` where any spec states
+    /// `true` (spec 12.2.4, C++ `UsdProperty::IsCustom`). The `custom`
+    /// metadata, and the flattened spec with it, are the weakest spec's,
+    /// `false` where it stores none (C++ `_GetPropCustomImpl` over
+    /// `SdfLayer::HasField`).
+    #[test]
+    fn custom_weakest_spec() -> Result<()> {
+        let field = sdf::FieldKey::Custom;
+        // Each case: the specs' opinions, strongest first, then `is_custom`,
+        // the field read, the metadata and the flattened spec.
+        let cases = [
+            (vec![TRUE, FALSE], (true, Some(true), Some(false), false)),
+            (vec![TRUE, None], (true, Some(true), Some(false), false)),
+            (vec![FALSE, TRUE], (true, Some(true), Some(true), true)),
+            (vec![None, TRUE], (true, Some(true), Some(true), true)),
+            (vec![None], (false, None, Some(false), false)),
+        ];
+        for (opinions, expected) in cases {
+            for kind in [sdf::SpecType::Attribute, sdf::SpecType::Relationship] {
+                let stage = property_stage(kind, field, &opinions, None);
+                let is_custom = match kind {
+                    sdf::SpecType::Attribute => stage.attribute("/Prim.x")?.is_custom()?,
+                    _ => stage.relationship("/Prim.x")?.is_custom()?,
+                };
+                let reads = (
+                    is_custom,
+                    stage.field::<bool>("/Prim.x", field)?,
+                    custom_metadata::<bool>(&stage, kind)?,
+                    flattened_custom(&stage)?,
+                );
+                assert_eq!(reads, expected, "{kind:?} {opinions:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A block the weakest spec stores is the `custom` metadata as stored,
+    /// and no value to a typed read; flattening refuses it, which leaves the
+    /// flattened spec not custom. A value of another type casts as C++
+    /// `SetInfo` casts it.
+    #[test]
+    fn custom_weakest_cast() -> Result<()> {
+        let field = sdf::FieldKey::Custom;
+        for kind in [sdf::SpecType::Attribute, sdf::SpecType::Relationship] {
+            let stage = property_stage(kind, field, &[TRUE, BLOCK], None);
+            assert_eq!(stage.field::<bool>("/Prim.x", field)?, Some(true));
+            assert_eq!(custom_metadata::<vt::Value>(&stage, kind)?, BLOCK);
+            assert_eq!(custom_metadata::<bool>(&stage, kind)?, None);
+            assert!(!flattened_custom(&stage)?);
+
+            let stage = property_stage(kind, field, &[FALSE, Some(vt::Value::Int(2))], None);
+            assert!(flattened_custom(&stage)?);
+        }
+        Ok(())
+    }
+
+    /// A read fails only where the spec that answers it fails to decode: the
+    /// specs past it are never read.
+    #[test]
+    fn unread_spec_failure() -> Result<()> {
+        let field = sdf::FieldKey::Variability.as_str();
+        let stage = property_stage(
+            sdf::SpecType::Relationship,
+            sdf::FieldKey::Variability,
+            &[UNIFORM, None],
+            Some(1),
+        );
+        let relationship = stage.relationship("/Prim.x")?;
+        assert_eq!(
+            relationship.metadata::<sdf::Variability>(field)?,
+            Some(sdf::Variability::Uniform)
+        );
+        assert_eq!(flattened_variability(&stage)?, sdf::Variability::Uniform);
+        let stage = property_stage(
+            sdf::SpecType::Relationship,
+            sdf::FieldKey::Variability,
+            &[UNIFORM, None],
+            Some(0),
+        );
+        assert!(
+            stage
+                .relationship("/Prim.x")?
+                .metadata::<sdf::Variability>(field)
+                .is_err()
+        );
+        assert!(stage.flatten().is_err());
+
+        let stage = property_stage(
+            sdf::SpecType::Attribute,
+            sdf::FieldKey::Variability,
+            &[UNIFORM, None],
+            Some(0),
+        );
+        assert_eq!(
+            stage.attribute("/Prim.x")?.variability()?,
+            Some(sdf::Variability::Varying)
+        );
+        assert_eq!(flattened_variability(&stage)?, sdf::Variability::Varying);
+        let stage = property_stage(
+            sdf::SpecType::Attribute,
+            sdf::FieldKey::Variability,
+            &[UNIFORM, None],
+            Some(1),
+        );
+        assert!(stage.attribute("/Prim.x")?.variability().is_err());
+        assert!(stage.flatten().is_err());
+        Ok(())
     }
 
     /// A class prim is abstract, and a schema library is nothing else. The
@@ -1020,7 +1657,7 @@ mod tests {
              over \"Prim\" (\n    customData = { asset strong = @./strong.png@ }\n)\n{\n}\n",
         )
         .expect("write");
-        let stage = Stage::open(root_path.to_string_lossy().as_ref()).expect("opens");
+        let stage = Stage::open(root_path.to_string_lossy()).expect("opens");
 
         let flattened = stage.flatten().expect("flattens");
         let custom = flattened
@@ -1052,7 +1689,7 @@ mod tests {
              customLayerData = { asset file = @`\"./${NAME}.png\"`@ }\n)\n",
         )
         .expect("write");
-        let stage = Stage::open(root_path.to_string_lossy().as_ref()).expect("opens");
+        let stage = Stage::open(root_path.to_string_lossy()).expect("opens");
 
         let flattened = stage.flatten_with(usd::FlattenAssets::Authored).expect("flattens");
         let data = flattened
@@ -1556,7 +2193,7 @@ def Widget "W" (
         let root = directory.path().join("root.usda");
         let stage = Stage::builder()
             .schema_registry(usd::SchemaRegistry::builder().register(family).build()?)
-            .open(&root.to_string_lossy())?;
+            .open(root.to_string_lossy())?;
         Ok((directory, stage))
     }
 

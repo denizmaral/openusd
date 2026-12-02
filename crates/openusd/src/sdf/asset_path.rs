@@ -463,9 +463,9 @@ fn resolve_path(
     if asset.is_empty() || asset.evaluated_path() == Some("") || outcome != AssetOutcome::Evaluated {
         return (asset, outcome);
     }
-    let identifier = registry.absolute_path(anchor, asset.asset_path());
-    if let Some(resolved) = registry.resolve(&identifier) {
-        asset.set_resolved_path(resolved.to_string_lossy().into_owned());
+    let identifier = registry.absolute_path(anchor, asset.asset_path(), ar::ResolverContext::empty());
+    if let Some(resolved) = registry.resolver().resolve(&identifier, ar::ResolverContext::empty()) {
+        asset.set_resolved_path(String::from(resolved));
     }
     (asset, outcome)
 }
@@ -486,7 +486,7 @@ fn anchor_path(
     let path = asset.evaluated_path().unwrap_or(asset.as_str());
     match anchor {
         Some(anchor) if !path.is_empty() && ar::is_relative_path(path) => {
-            AssetPath::new(registry.absolute_path(Some(anchor), path))
+            AssetPath::new(registry.absolute_path(Some(anchor), path, ar::ResolverContext::empty()))
         }
         _ => AssetPath::new(path),
     }
@@ -504,7 +504,7 @@ mod tests {
     #[test]
     fn anchor_relative_paths() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let anchor = ar::ResolvedPath::new(dir.path().join("root.usda"));
+        let anchor = ar::tests::location(dir.path().join("root.usda"));
         let registry = sdf::LayerRegistry::default();
         let variables = HashMap::from([
             ("V".to_string(), vt::Value::from("x")),
@@ -517,7 +517,8 @@ mod tests {
             assert!(errors.is_empty(), "{errors:?}");
             value.try_as_asset_path().expect("an asset").as_str().to_string()
         };
-        let beside = |name: &str| sdf::absolute_path_at(&registry, Some(&anchor), name);
+        let beside =
+            |name: &str| sdf::absolute_path_at(registry.view(ar::ResolverContext::empty()), Some(&anchor), name);
 
         assert!(anchored("./missing.png").contains("missing.png") && !anchored("./missing.png").starts_with('.'));
         assert_eq!(anchored("`\"./tex_${V}.png\"`"), beside("./tex_x.png"));

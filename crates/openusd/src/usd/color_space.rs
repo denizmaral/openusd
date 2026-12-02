@@ -5,7 +5,7 @@
 //! one. Otherwise it is the `colorSpace:name` of the nearest prim, from the
 //! attribute's own up through its ancestors, that has [`ColorSpaceAPI`]
 //! applied. A name is valid when it is a built-in
-//! [`gf::ColorSpace`](crate::gf::ColorSpace) or a [`ColorSpaceDefinitionAPI`]
+//! [`gf::ColorSpace`] or a [`ColorSpaceDefinitionAPI`]
 //! instance on the prim or an ancestor defines it.
 //!
 //! [`ColorSpaceAPI`] and [`ColorSpaceDefinitionAPI`] are generated from the
@@ -278,7 +278,7 @@ impl ColorSpaceDefinitionAPI {
     /// edit (C++ `CreateColorSpaceAttrsWithMatrix`): the primaries and white
     /// point are those [`gf::ColorSpace::from_matrix`] derives.
     ///
-    /// `rgb_to_xyz` follows the [`gf`](crate::gf) row-vector convention,
+    /// `rgb_to_xyz` follows the [`gf`] row-vector convention,
     /// `xyz = rgb · M`; C++ takes the transpose. With a linear bias above 0,
     /// C++ derives other primaries, from a curve without its linear segment
     /// (see [`gf::ColorSpace::transfer_params`]).
@@ -382,7 +382,8 @@ mod tests {
             ColorSpaceAPI::compute_attribute_name(&inherited, None)?,
             Some(tf::Token::new("studio"))
         );
-        let own = chair.create_attribute("albedo", "color3f")?.set_color_space("raw")?;
+        let own = chair.create_attribute("albedo", "color3f")?;
+        own.set_color_space("raw")?;
         assert_eq!(own.color_space()?, Some(tf::Token::new("raw")));
         assert_eq!(
             ColorSpaceAPI::compute_attribute_name(&own, None)?,

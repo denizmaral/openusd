@@ -79,6 +79,7 @@ impl UndoStage {
             stack: VecDeque::new(),
             in_flight: Vec::new(),
             frames: Vec::new(),
+            edit_groups: Vec::new(),
             capacity: capacity.max(1),
         };
         let capture = CaptureStage::new(stage, journal, |journal| UndoRecorder { journal });
@@ -101,7 +102,7 @@ impl UndoStage {
     ///
     /// let undo = UndoStage::from(Stage::builder().in_memory("scene.usda")?);
     /// undo.group(|stage| {
-    ///     stage.define_prim("/World")?.set_type_name("Xform")?;
+    ///     stage.define_typed_prim("/World", "Xform")?;
     ///     Ok::<_, openusd::Error>(())
     /// })?;
     /// assert_eq!(undo.undo_depth(), 1);
@@ -317,6 +318,9 @@ struct Inverse {
 /// ([`PendingChange::generation`]).
 struct InFlight {
     generation: u64,
+    /// The stage edit's group the transaction commits for, if any
+    /// ([`PendingChange::group`]).
+    group: Option<u64>,
     transaction: Transaction,
 }
 
@@ -334,6 +338,10 @@ struct Journal {
     /// order: a group's transactions; a revert's transactions still to
     /// replay, its replay in progress, then the steps recorded inside it.
     frames: Vec<Frame>,
+    /// The open groups of one stage edit ([`TxnObserver::open_group`]), each
+    /// by its id with the transactions it sealed, oldest first. They seal as
+    /// one into the innermost frame when they close.
+    edit_groups: Vec<(u64, Vec<Transaction>)>,
     /// The maximum number of steps on [`stack`](Self::stack).
     capacity: usize,
 }
@@ -415,6 +423,10 @@ impl Journal {
                 }
             }
         }
+        self.edit_groups
+            .iter()
+            .flat_map(|(_, transactions)| transactions)
+            .for_each(&mut add);
         self.in_flight
             .iter()
             .map(|flight| &flight.transaction)
@@ -428,6 +440,9 @@ impl Journal {
     fn discard(&mut self) {
         self.in_flight.clear();
         self.stack.clear();
+        for (_, transactions) in &mut self.edit_groups {
+            transactions.clear();
+        }
         for frame in &mut self.frames {
             match frame {
                 Frame::Group(transactions) => transactions.clear(),
@@ -469,6 +484,16 @@ impl Journal {
         }
     }
 
+    /// Close the stage edit's group `group`: what it sealed joins the
+    /// innermost frame as one, as a closing group's does.
+    fn close_edit_group(&mut self, group: u64) {
+        let Some(at) = self.edit_groups.iter().position(|(held, _)| *held == group) else {
+            return;
+        };
+        let (_, own) = self.edit_groups.remove(at);
+        self.join_innermost(own);
+    }
+
     /// Close the innermost frame, an open group: what it committed joins
     /// the enclosing group, is recorded as one step of the enclosing
     /// revert, or is the newest step.
@@ -476,6 +501,14 @@ impl Journal {
         let Some(Frame::Group(own)) = self.frames.pop() else {
             unreachable!("a group closes as the innermost frame");
         };
+        self.join_innermost(own);
+    }
+
+    /// Seal `own`, the transactions a closing group committed, as one into
+    /// the innermost frame: the enclosing group, a step of the enclosing
+    /// revert, or the newest step. A group that committed nothing adds
+    /// nothing.
+    fn join_innermost(&mut self, own: Vec<Transaction>) {
         if own.is_empty() {
             return;
         }
@@ -547,6 +580,20 @@ impl Journal {
     /// frames, which closes into one step, loses its stale transaction and
     /// the older ones.
     fn drop_stale(&mut self, stale: impl Fn(&Transaction) -> bool) {
+        // The open stage-edit groups hold the newest history.
+        for at in (0..self.edit_groups.len()).rev() {
+            if let Some(newest) = self.edit_groups[at].1.iter().rposition(&stale) {
+                self.edit_groups[at].1.drain(..=newest);
+                for (_, older) in &mut self.edit_groups[..at] {
+                    older.clear();
+                }
+                for unit in self.frame_units() {
+                    self.drop_unit(unit, None);
+                }
+                self.stack.clear();
+                return;
+            }
+        }
         let units = self.frame_units();
         for (at, &unit) in units.iter().enumerate() {
             if let Some(newest) = self.unit(unit).into_iter().rposition(&stale) {
@@ -579,6 +626,10 @@ impl Journal {
     fn depart(&mut self, layers: &HashSet<pcp::LayerId>) {
         let touches =
             |transaction: &Transaction| transaction.layers.iter().any(|inverse| layers.contains(&inverse.layer));
+        // A stage edit's group still open drops what names a departed layer.
+        for (_, transactions) in &mut self.edit_groups {
+            transactions.retain(|transaction| !touches(transaction));
+        }
         let mut units = self.frame_units();
         units.extend((0..self.stack.len()).rev().map(Unit::Step));
         // The footprints the dropped units leave on the other layers.
@@ -814,6 +865,18 @@ impl TxnObserver for UndoRecorder {
         self.journal.borrow().hold(layers);
     }
 
+    fn open_group(&self, group: u64) {
+        self.journal.borrow_mut().edit_groups.push((group, Vec::new()));
+    }
+
+    fn close_group(&self, group: u64) {
+        self.journal.borrow_mut().close_edit_group(group);
+    }
+
+    fn discard_group(&self, group: u64) {
+        self.journal.borrow_mut().edit_groups.retain(|(held, _)| *held != group);
+    }
+
     fn capture(&self, _stage: &Stage, change: &PendingChange<'_>, layer: pcp::LayerId) {
         // Only the stage's own edits are undoable: another editor's edit to a
         // layer the stage holds, or one made through a layer handle, is not
@@ -847,6 +910,7 @@ impl TxnObserver for UndoRecorder {
             Some(bucket) if bucket.generation == change.generation => bucket.transaction.layers.push(inverse),
             _ => journal.in_flight.push(InFlight {
                 generation: change.generation,
+                group: change.group,
                 transaction: Transaction {
                     mapping: change.mapping.cloned(),
                     layers: vec![inverse],
@@ -901,7 +965,21 @@ impl TxnObserver for UndoRecorder {
             let footprint = footprint_of(footprints, inverse.layer).expect("an observed commit carries its footprint");
             inverse.footprint = Rc::clone(footprint);
         }
-        journal.seal(transaction);
+        // An edit a sink makes while a stage edit's group is open joins the
+        // group when it overlaps what the group holds, so undo reverts the
+        // two in the reverse of the order they landed.
+        let group = bucket.group.or_else(|| {
+            journal
+                .edit_groups
+                .iter()
+                .rev()
+                .find(|(_, held)| held.iter().any(|held| held.overlaps(footprints)))
+                .map(|(group, _)| *group)
+        });
+        match journal.edit_groups.iter_mut().find(|(held, _)| Some(*held) == group) {
+            Some((_, transactions)) => transactions.push(transaction),
+            None => journal.seal(transaction),
+        }
     }
 }
 
@@ -1062,12 +1140,29 @@ mod tests {
     use super::*;
     use crate::usd::diff::tests::create;
     use crate::usd::stage::tests::recorder_counts;
-    use crate::usd::{ApplyMode, Diff, Edit, EditTarget, ListPosition, NamespaceEditor, StageSink};
+    use crate::usd::{
+        ApplyMode, Cause, CommittedChange, Diff, Edit, EditTarget, NamespaceEditor, ObjectsChanged, StageSink,
+        Subscription,
+    };
     use crate::{Error, Result};
     use crate::{sdf, tf, vt};
 
     fn in_memory_stage() -> Result<Stage> {
         Stage::builder().in_memory("anon.usda")
+    }
+
+    /// An undo stage where `/World` references `/Asset`, which declares the
+    /// attribute `x`: a write of `/World.x` on the root layer stamps a spec
+    /// there first.
+    fn referenced_attribute() -> Result<UndoStage> {
+        let stage = UndoStage::from(in_memory_stage()?);
+        stage.define_prim("/Asset")?;
+        stage.create_attribute("/Asset.x", "double")?;
+        stage.define_prim("/World")?.references().add(sdf::Reference {
+            prim_path: sdf::path("/Asset")?,
+            ..Default::default()
+        })?;
+        Ok(stage)
     }
 
     /// Author a `def` Xform prim spec directly on a layer, for the direct-edit
@@ -1114,6 +1209,202 @@ mod tests {
         Ok(())
     }
 
+    /// A value set where the edit target has no spec stamps the spec and
+    /// sets the value in two transactions, which make one undo step: one
+    /// undo leaves no spec behind.
+    #[test]
+    fn undo_stamped_set() -> Result<()> {
+        let stage = referenced_attribute()?;
+        let depth = stage.undo_depth();
+        stage.attribute("/World.x")?.set(1.0_f64)?;
+        assert_eq!(stage.undo_depth(), depth + 1);
+        assert!(stage.undo()?);
+        let x = sdf::path("/World.x")?;
+        assert!(!stage.root_layer().try_borrow()?.data().has_spec(&x));
+        Ok(())
+    }
+
+    /// A rejected write takes back only what its stamp created: a prim a
+    /// sink defined beneath the stamped `over` meanwhile stays, and so does
+    /// the `over` holding it.
+    #[test]
+    fn rejected_write_keeps_sink_edit() -> Result<()> {
+        struct RejectNth(Cell<u32>, u32);
+        impl sdf::LayerSink for RejectNth {
+            fn before_commit(&self, _: &sdf::PendingLayerChange<'_>) -> Result<(), sdf::sink::Error> {
+                self.0.set(self.0.get() + 1);
+                match self.0.get() == self.1 {
+                    true => Err(sdf::sink::Error::new("the value is refused")),
+                    false => Ok(()),
+                }
+            }
+        }
+        let stage = UndoStage::from(in_memory_stage()?);
+        stage.define_prim("/Asset/Geo")?;
+        stage.create_attribute("/Asset/Geo.x", "double")?;
+        stage.define_prim("/World")?.references().add(sdf::Reference {
+            prim_path: sdf::path("/Asset")?,
+            ..Default::default()
+        })?;
+        let fired = Rc::new(Cell::new(false));
+        let once = Rc::clone(&fired);
+        let _sink = stage.add_sink(move |stage: &Stage, _: &CommittedChange<'_>| {
+            if !once.replace(true) {
+                stage.define_prim("/World/Geo/Marker").expect("the stage is free");
+            }
+        })?;
+        // The stamp, the sink's define, then the write, which is refused.
+        stage.root_layer().add_sink(RejectNth(Cell::new(0), 3))?;
+        let written = stage.attribute("/World/Geo.x")?.set(2.0_f64);
+        assert!(fired.get());
+        assert!(written.is_err(), "{written:?}");
+        let layer = stage.root_layer();
+        let data = layer.try_borrow()?;
+        assert!(data.data().has_spec(&sdf::path("/World/Geo/Marker")?));
+        assert!(!data.data().has_spec(&sdf::path("/World/Geo.x")?));
+        Ok(())
+    }
+
+    /// An edit a sink makes on the stamped spec as it lands joins the write's
+    /// step: one undo reverts the three, newest first, and leaves no spec
+    /// the layer never had.
+    #[test]
+    fn overlapping_sink_edit_joins() -> Result<()> {
+        let stage = referenced_attribute()?;
+        let depth = stage.undo_depth();
+        let fired = Rc::new(Cell::new(false));
+        let once = Rc::clone(&fired);
+        let _sink = stage.add_sink(move |stage: &Stage, _: &CommittedChange<'_>| {
+            if !once.replace(true) {
+                let x = stage.attribute("/World.x").expect("a property path");
+                x.set(5.0_f64).expect("the stage is free");
+            }
+        })?;
+        stage.attribute("/World.x")?.set(1.0_f64)?;
+        assert!(fired.get());
+        assert_eq!(stage.undo_depth(), depth + 1, "the sink's edit is the write's step");
+        assert!(stage.undo()?);
+        let x = sdf::path("/World.x")?;
+        assert!(!stage.root_layer().try_borrow()?.data().has_spec(&x));
+        Ok(())
+    }
+
+    /// An edit made elsewhere, as the stamp lands, over what the stamp
+    /// touched leaves the stamp stale: it goes with every older step, and
+    /// only the write stays undoable.
+    #[test]
+    fn foreign_edit_drops_stamp() -> Result<()> {
+        let stage = referenced_attribute()?;
+        assert!(stage.undo_depth() > 0);
+        let fired = Rc::new(Cell::new(false));
+        let once = Rc::clone(&fired);
+        let layer = stage.root_layer();
+        let _sink = stage.add_sink(move |_: &Stage, _: &CommittedChange<'_>| {
+            if !once.replace(true) {
+                layer
+                    .edit(|e| {
+                        let x = sdf::path("/World.x")?;
+                        e.data_mut()
+                            .set_field(&x, "documentation", vt::Value::String("note".into()));
+                        Ok(())
+                    })
+                    .expect("the layer is free");
+            }
+        })?;
+        stage.attribute("/World.x")?.set(1.0_f64)?;
+        assert!(fired.get());
+        assert_eq!(stage.undo_depth(), 1);
+        Ok(())
+    }
+
+    /// A stamped write a layer sink rejects leaves the layer and the undo
+    /// history as they were: the stamp that committed first is taken back,
+    /// and the group is forgotten.
+    #[test]
+    fn rejected_write_unstamps() -> Result<()> {
+        struct RejectSecond(Cell<u32>);
+        impl sdf::LayerSink for RejectSecond {
+            fn before_commit(&self, _: &sdf::PendingLayerChange<'_>) -> Result<(), sdf::sink::Error> {
+                self.0.set(self.0.get() + 1);
+                match self.0.get() {
+                    2 => Err(sdf::sink::Error::new("the value is refused")),
+                    _ => Ok(()),
+                }
+            }
+        }
+        let stage = referenced_attribute()?;
+        let depth = stage.undo_depth();
+        stage.root_layer().add_sink(RejectSecond(Cell::new(0)))?;
+        let written = stage.attribute("/World.x")?.set(2.0_f64);
+        assert!(written.is_err(), "{written:?}");
+        let x = sdf::path("/World.x")?;
+        assert!(!stage.root_layer().try_borrow()?.data().has_spec(&x));
+        assert_eq!(stage.undo_depth(), depth);
+        Ok(())
+    }
+
+    /// An edit a sink makes as the stamp lands is not the write's: one undo
+    /// reverts the stamped write, and the sink's edit stays a step of its
+    /// own.
+    #[test]
+    fn sink_edit_outside_write() -> Result<()> {
+        let stage = referenced_attribute()?;
+        let fired = Rc::new(Cell::new(false));
+        let once = Rc::clone(&fired);
+        let _sink = stage.add_sink(move |stage: &Stage, _: &CommittedChange<'_>| {
+            if !once.replace(true) {
+                stage.define_prim("/Other").expect("the stage is free");
+            }
+        })?;
+        let depth = stage.undo_depth();
+        stage.attribute("/World.x")?.set(1.0_f64)?;
+        assert!(fired.get());
+        assert_eq!(stage.undo_depth(), depth + 2);
+        assert!(stage.undo()?);
+        let x = sdf::path("/World.x")?;
+        assert!(!stage.root_layer().try_borrow()?.data().has_spec(&x));
+        assert!(stage.prim("/Other")?.is_valid()?);
+        Ok(())
+    }
+
+    /// A write the target already holds the spec for is one transaction, and
+    /// opens no group: an edit a sink makes as it lands is its own step.
+    #[test]
+    fn unstamped_set_ungrouped() -> Result<()> {
+        let stage = UndoStage::from(in_memory_stage()?);
+        stage.define_prim("/World")?;
+        stage.create_attribute("/World.x", "double")?;
+        let fired = Rc::new(Cell::new(false));
+        let once = Rc::clone(&fired);
+        let _sink = stage.add_sink(move |stage: &Stage, _: &CommittedChange<'_>| {
+            if !once.replace(true) {
+                stage.define_prim("/Other").expect("the stage is free");
+            }
+        })?;
+        let depth = stage.undo_depth();
+        stage.attribute("/World.x")?.set(1.0_f64)?;
+        assert!(fired.get());
+        assert_eq!(stage.undo_depth(), depth + 2);
+        Ok(())
+    }
+
+    /// A recorder a sink installs while a stamped write runs never opened its
+    /// group, and is not asked to close it.
+    #[test]
+    fn recorder_joins_mid_write() -> Result<()> {
+        let stage = referenced_attribute()?;
+        let joined: Rc<RefCell<Option<UndoStage>>> = Rc::default();
+        let slot = Rc::clone(&joined);
+        let _sink = stage.add_sink(move |stage: &Stage, _: &CommittedChange<'_>| {
+            if slot.borrow().is_none() {
+                slot.replace(Some(UndoStage::from(stage.clone())));
+            }
+        })?;
+        stage.attribute("/World.x")?.set(1.0_f64)?;
+        assert!(joined.borrow().is_some());
+        Ok(())
+    }
+
     /// A layer listing a prim's children in another order undoes to the order
     /// it replaced.
     #[test]
@@ -1123,6 +1414,7 @@ mod tests {
         stage.define_prim("/W/b")?;
         let root = stage.root_layer().identifier().to_string();
         let diff = Diff {
+            layer: sdf::LayerKey::default(),
             edits: vec![Edit::SetField {
                 path: sdf::path("/W")?,
                 spec_type: sdf::SpecType::Prim,
@@ -1188,6 +1480,7 @@ mod tests {
         }
         let root = stage.root_layer().identifier().to_string();
         let diff = Diff {
+            layer: sdf::LayerKey::default(),
             edits: vec![
                 create("/W/d", sdf::SpecType::Prim, None)?,
                 Edit::SetField {
@@ -1362,6 +1655,65 @@ mod tests {
         Ok(())
     }
 
+    /// A field an edit changes and puts back records no undo step and no
+    /// replay edit; beside a field the edit changes, only that one is undone
+    /// and replayed.
+    #[test]
+    fn restored_field_unrecorded() -> Result<()> {
+        let stage = in_memory_stage()?;
+        stage.define_prim("/World")?;
+        let replay = ReplayStage::from(stage.clone());
+        let undo = UndoStage::from(stage);
+        let root = undo.root_layer().identifier().to_string();
+        let world = sdf::path("/World")?;
+        let doc = sdf::FieldKey::Documentation.as_str();
+        let comment = sdf::FieldKey::Comment.as_str();
+        let draft = |layer: &mut sdf::LayerEdit<'_>| {
+            let data = layer.data_mut();
+            data.set_field(&world, doc, vt::Value::String("draft".into()));
+            data.erase_field(&world, doc);
+        };
+
+        undo.edit_layer(&root, |layer| {
+            draft(layer);
+            Ok(())
+        })?;
+        assert_eq!(undo.undo_depth(), 0);
+        assert!(replay.diff().is_empty());
+
+        undo.edit_layer(&root, |layer| {
+            draft(layer);
+            layer
+                .data_mut()
+                .set_field(&world, comment, vt::Value::String("c".into()));
+            Ok(())
+        })?;
+        let edits: Vec<Edit> = replay.diff().into_iter().flat_map(|diff| diff.edits).collect();
+        assert_eq!(
+            edits,
+            [Edit::SetField {
+                path: world.clone(),
+                spec_type: sdf::SpecType::Prim,
+                field: tf::Token::from(comment),
+                value: vt::Value::String("c".into()),
+            }]
+        );
+        assert_eq!(undo.undo_depth(), 1);
+        let inverse: Vec<Edit> = undo.capture.log().borrow().stack[0]
+            .iter()
+            .flat_map(|transaction| &transaction.layers)
+            .flat_map(|layer| layer.edits.clone())
+            .collect();
+        assert_eq!(
+            inverse,
+            [Edit::EraseField {
+                path: world,
+                field: tf::Token::from(comment),
+            }]
+        );
+        Ok(())
+    }
+
     /// Every spec created in one transaction undoes together as one step: an
     /// ancestor chain authored by a single `define_prim` is one step.
     #[test]
@@ -1408,7 +1760,7 @@ mod tests {
         }
 
         let stage = UndoStage::from(in_memory_stage()?);
-        stage.add_sink(Panics(Cell::new(false)))?;
+        let _sink = stage.add_sink(Panics(Cell::new(false)))?;
         let unwound = panic::catch_unwind(AssertUnwindSafe(|| stage.define_prim("/Lost")));
         assert!(unwound.is_err());
         assert!(!stage.prim("/Lost")?.is_valid()?, "the transaction rolled back");
@@ -1589,7 +1941,7 @@ mod tests {
 
         let stage = in_memory_stage()?;
         let events = Rc::new(RefCell::new(Vec::new()));
-        stage.add_sink(Log {
+        let _sink = stage.add_sink(Log {
             panicked: Cell::new(false),
             events: Rc::clone(&events),
         })?;
@@ -1618,7 +1970,7 @@ mod tests {
         let fired = Cell::new(false);
         let failed = Rc::new(Cell::new(false));
         let reported = Rc::clone(&failed);
-        undo.add_sink(move |_: &Stage, _: &CommittedChange<'_>| {
+        let _sink = undo.add_sink(move |_: &Stage, _: &CommittedChange<'_>| {
             if fired.replace(true) {
                 return;
             }
@@ -1916,6 +2268,26 @@ mod tests {
         Ok(())
     }
 
+    /// An edit through a variant edit target, with no stage sink installed,
+    /// undoes inside the variant.
+    #[test]
+    fn undo_variant_target() -> Result<()> {
+        let undo = UndoStage::from(in_memory_stage()?);
+        undo.define_prim("/Prim")?;
+        let root = undo.edit_target().layer_identifier().to_string();
+        undo.set_edit_target(EditTarget::for_local_direct_variant(
+            root,
+            sdf::path("/Prim{set=sel}")?,
+        )?)?;
+        undo.define_prim("/Prim/child")?;
+        let spec = sdf::path("/Prim{set=sel}child")?;
+        let authored = |undo: &UndoStage| undo.root_layer().borrow().data().spec_type(&spec).is_some();
+        assert!(authored(&undo));
+        assert!(undo.undo()?);
+        assert!(!authored(&undo));
+        Ok(())
+    }
+
     /// Two stage edits a sink makes from `after_commit` to one field replay as
     /// two steps, each with its own value, though their notices wait for the
     /// delivery they run inside.
@@ -1926,12 +2298,12 @@ mod tests {
         source.create_attribute("/A.x", "double")?;
         let stage = (*source).clone();
         let fired = Cell::new(false);
-        source.add_sink(move |_: &Stage, _: &CommittedChange<'_>| {
+        let _sink = source.add_sink(move |_: &Stage, _: &CommittedChange<'_>| {
             if fired.replace(true) {
                 return;
             }
             let x = stage.attribute("/A.x").expect("a valid path");
-            let x = x.set(1.0_f64).expect("the first set");
+            x.set(1.0_f64).expect("the first set");
             x.set(2.0_f64).expect("the second set");
         })?;
         source.define_prim("/Trigger")?;
@@ -2126,7 +2498,7 @@ mod tests {
         let stage = Stage::clone(&a);
         slot.replace(Some(a));
         stage.attribute("/P.x")?.set(1.0)?;
-        stage.remove_sink(sink)?;
+        sink.detach().map_err(|(_, error)| error)?;
         assert_eq!(*seen.borrow(), [(false, false)]);
         assert_eq!(x(&stage)?, Some(2.0), "B's value stays");
         slot.take();
@@ -2267,7 +2639,7 @@ mod tests {
         })?;
         armed.set(true);
         assert!(a.undo()?);
-        a.remove_sink(sink)?;
+        sink.detach().map_err(|(_, error)| error)?;
         assert!(!a.prim("/G")?.is_valid()?, "the newest transaction reverted");
         assert_eq!(x(&a)?, Some(2.0), "the stale one was not replayed");
         assert!(!a.can_undo());
@@ -2327,7 +2699,7 @@ mod tests {
         armed.set(true);
         let undone = slot.borrow().as_ref().expect("the wrapper is set").undo()?;
         assert!(undone);
-        stage.remove_sink(sink)?;
+        sink.detach().map_err(|(_, error)| error)?;
         assert!(!stage.prim("/A")?.is_valid()?, "the whole step reverted");
         assert!(!stage.prim("/B")?.is_valid()?);
         slot.take();
@@ -2339,12 +2711,8 @@ mod tests {
     #[test]
     fn foreign_variant_drops_step() -> Result<()> {
         let (_dir, a, b) = shared_pair()?;
-        a.prim("/Q")?
-            .variant_set("v")
-            .add_variant("a", ListPosition::BackOfPrepend)?;
-        b.prim("/Q")?
-            .variant_set("v")
-            .add_variant("b", ListPosition::BackOfPrepend)?;
+        a.prim("/Q")?.variant_set("v").add_variant("a")?;
+        b.prim("/Q")?.variant_set("v").add_variant("b")?;
         assert!(!a.can_undo());
         Ok(())
     }
@@ -2420,17 +2788,17 @@ mod tests {
     }
 
     /// Installs `act` on `undo` ([`OnCommit`]), returning the slot holding
-    /// `undo` and the countdown arming the act.
-    fn hooked(undo: UndoStage, act: impl Fn(&UndoStage) + 'static) -> Result<(Slot, Rc<Cell<u32>>)> {
+    /// `undo`, the countdown arming the act and the sink's subscription.
+    fn hooked(undo: UndoStage, act: impl Fn(&UndoStage) + 'static) -> Result<(Slot, Rc<Cell<u32>>, Subscription)> {
         let slot: Slot = Rc::default();
         let countdown = Rc::new(Cell::new(0));
-        undo.add_sink(OnCommit {
+        let sink = undo.add_sink(OnCommit {
             slot: Rc::clone(&slot),
             countdown: Rc::clone(&countdown),
             act: Box::new(act),
         })?;
         slot.replace(Some(undo));
-        Ok((slot, countdown))
+        Ok((slot, countdown, sink))
     }
 
     /// The undo stage in `slot`.
@@ -2438,12 +2806,19 @@ mod tests {
         Ref::map(slot.borrow(), |undo| undo.as_ref().expect("the slot holds the stage"))
     }
 
-    /// Records the attribute each own commit changes, in order.
-    struct Order(Rc<RefCell<Vec<String>>>);
+    /// Records the attribute each own commit changes, in order: whether the
+    /// commit is own, from its record, and the attribute from what it
+    /// changed, which follows the record.
+    struct Order(Rc<RefCell<Vec<String>>>, Cell<bool>);
 
     impl StageSink for Order {
         fn after_commit(&self, _: &Stage, change: &CommittedChange<'_>) {
-            if change.is_own()
+            self.1.set(change.is_own());
+        }
+
+        fn objects_changed(&self, _: &Stage, change: &ObjectsChanged<'_>) {
+            if matches!(change.cause, Cause::Commit(_))
+                && self.1.get()
                 && let Some(path) = change.changed_info_only.first()
             {
                 self.0.borrow_mut().push(path.as_str().to_owned());
@@ -2459,7 +2834,7 @@ mod tests {
         let undo = scene()?;
         set(&undo, "/A.x", 1.0)?;
         let depth = undo.undo_depth();
-        let (slot, countdown) = hooked(undo, |undo| set(undo, "/O.x", 9.0).expect("the sink's edit"))?;
+        let (slot, countdown, _sink) = hooked(undo, |undo| set(undo, "/O.x", 9.0).expect("the sink's edit"))?;
         countdown.set(1);
         {
             let undo = held(&slot);
@@ -2484,7 +2859,7 @@ mod tests {
             set(undo, "/A.x", 1.0)?;
             set(undo, "/B.x", 2.0)
         })?;
-        let (slot, countdown) = hooked(undo, |undo| set(undo, "/A.x", 5.0).expect("the sink's edit"))?;
+        let (slot, countdown, _sink) = hooked(undo, |undo| set(undo, "/A.x", 5.0).expect("the sink's edit"))?;
         countdown.set(1);
         {
             let undo = held(&slot);
@@ -2510,7 +2885,7 @@ mod tests {
     fn callback_group_one_step() -> Result<()> {
         let undo = scene()?;
         set(&undo, "/A.x", 1.0)?;
-        let (slot, countdown) = hooked(undo, |undo| {
+        let (slot, countdown, _sink) = hooked(undo, |undo| {
             undo.group(|undo| {
                 set(undo, "/B.x", 1.0)?;
                 set(undo, "/C.x", 1.0)
@@ -2536,7 +2911,7 @@ mod tests {
     fn callback_group_rolls_back() -> Result<()> {
         let undo = scene()?;
         set(&undo, "/A.x", 1.0)?;
-        let (slot, countdown) = hooked(undo, |undo| {
+        let (slot, countdown, _sink) = hooked(undo, |undo| {
             let failed = undo.group(|undo| -> Result<()> {
                 set(undo, "/B.x", 1.0)?;
                 Err(Error::UnresolvedAsset("/Rolled".to_owned()))
@@ -2565,7 +2940,7 @@ mod tests {
             set(undo, "/A.x", 1.0)?;
             set(undo, "/B.x", 2.0)
         })?;
-        let (slot, countdown) = hooked(undo, |undo| {
+        let (slot, countdown, _sink) = hooked(undo, |undo| {
             let failed = undo.group(|undo| -> Result<()> {
                 set(undo, "/A.x", 5.0)?;
                 Err(Error::UnresolvedAsset("/Rolled".to_owned()))
@@ -2591,7 +2966,7 @@ mod tests {
     fn foreign_drops_recorded() -> Result<()> {
         let (_dir, a, b) = shared_pair()?;
         a.attribute("/P.x")?.set(1.0)?;
-        let (slot, countdown) = hooked(a, move |a| {
+        let (slot, countdown, _sink) = hooked(a, move |a| {
             set(a, "/Q.z", 3.0).expect("the sink's edit");
             set(&b, "/Q.z", 4.0).expect("the foreign edit");
         })?;
@@ -2613,7 +2988,7 @@ mod tests {
     fn panic_keeps_recorded() -> Result<()> {
         let undo = scene()?;
         set(&undo, "/A.x", 1.0)?;
-        let (slot, countdown) = hooked(undo, |undo| {
+        let (slot, countdown, _sink) = hooked(undo, |undo| {
             set(undo, "/O.x", 9.0).expect("the sink's edit");
             panic!("the sink failed");
         })?;
@@ -2659,9 +3034,9 @@ mod tests {
         let undo = scene()?;
         three_step(&undo)?;
         let armed = Rc::new(Cell::new(0));
-        undo.add_sink(PanicBefore(Rc::clone(&armed)))?;
+        let _sink = undo.add_sink(PanicBefore(Rc::clone(&armed)))?;
         let order = Rc::new(RefCell::new(Vec::new()));
-        undo.add_sink(Order(Rc::clone(&order)))?;
+        let _sink = undo.add_sink(Order(Rc::clone(&order), Cell::new(false)))?;
         armed.set(2);
         let unwound = panic::catch_unwind(AssertUnwindSafe(|| undo.undo()));
         assert!(unwound.is_err());
@@ -2680,7 +3055,7 @@ mod tests {
     fn panic_after_commit() -> Result<()> {
         let undo = scene()?;
         three_step(&undo)?;
-        let (slot, countdown) = hooked(undo, |_| panic!("the sink failed after the commit"))?;
+        let (slot, countdown, _sink) = hooked(undo, |_| panic!("the sink failed after the commit"))?;
         // The step's last replay, `/A.x`'s.
         countdown.set(3);
         let unwound = panic::catch_unwind(AssertUnwindSafe(|| held(&slot).undo()));
@@ -2723,8 +3098,8 @@ mod tests {
         let veto = Rc::new(Cell::new(true));
         let vetoing = undo.root_layer().add_sink(VetoB(Rc::clone(&veto)))?;
         let order = Rc::new(RefCell::new(Vec::new()));
-        undo.add_sink(Order(Rc::clone(&order)))?;
-        let (slot, countdown) = hooked(undo, |undo| set(undo, "/O.x", 9.0).expect("the sink's edit"))?;
+        let _sink = undo.add_sink(Order(Rc::clone(&order), Cell::new(false)))?;
+        let (slot, countdown, _sink) = hooked(undo, |undo| set(undo, "/O.x", 9.0).expect("the sink's edit"))?;
         countdown.set(1);
         {
             let undo = held(&slot);
@@ -2765,7 +3140,7 @@ mod tests {
             set(a, "/B.x", 1.0)?;
             set(a, "/C.x", 1.0)
         })?;
-        let (slot, countdown) = hooked(a, move |a| {
+        let (slot, countdown, _sink) = hooked(a, move |a| {
             set(a, "/A.x", 5.0).expect("the sink's edit protects the oldest");
             set(&b, "/A.w", 7.0).expect("the foreign edit drops it");
         })?;
@@ -2791,7 +3166,7 @@ mod tests {
             "def \"A\" {\n    double x = 0\n}\ndef \"B\" {\n    double x = 0\n}\ndef \"C\" {\n    double x = 0\n}\n",
         )?;
         three_step(&a)?;
-        let (slot, countdown) = hooked(a, move |_| {
+        let (slot, countdown, _sink) = hooked(a, move |_| {
             set(&b, "/B.x", 7.0).expect("the foreign edit");
         })?;
         countdown.set(1);
@@ -2813,7 +3188,7 @@ mod tests {
     fn reset_keeps_boundary() -> Result<()> {
         let undo = scene()?;
         three_step(&undo)?;
-        let (slot, countdown) = hooked(undo, |undo| {
+        let (slot, countdown, _sink) = hooked(undo, |undo| {
             set(undo, "/A.x", 5.0).expect("the sink's edit");
             undo.reset();
         })?;
@@ -2835,7 +3210,7 @@ mod tests {
     fn capacity_on_finalize() -> Result<()> {
         let undo = scene_with(2)?;
         three_step(&undo)?;
-        let (slot, countdown) = hooked(undo, |undo| {
+        let (slot, countdown, _sink) = hooked(undo, |undo| {
             set(undo, "/A.x", 5.0).expect("protects the oldest");
             set(undo, "/O.x", 9.0).expect("a second step");
         })?;
@@ -2863,7 +3238,7 @@ mod tests {
             set(undo, "/A.x", 1.0)?;
             set(undo, "/B.x", 1.0)
         })?;
-        let (slot, countdown) = hooked(undo, |undo| {
+        let (slot, countdown, _sink) = hooked(undo, |undo| {
             undo.reset();
             set(undo, "/A.x", 5.0).expect("the sink's edit after the reset");
         })?;
@@ -2889,7 +3264,7 @@ mod tests {
         set(&undo, "/B.x", 1.0)?;
         let refused = Rc::new(Cell::new(None));
         let seen = Rc::clone(&refused);
-        let (slot, countdown) = hooked(undo, move |undo| seen.set(Some(undo.undo().expect("the nested undo"))))?;
+        let (slot, countdown, _sink) = hooked(undo, move |undo| seen.set(Some(undo.undo().expect("the nested undo"))))?;
         countdown.set(1);
         {
             let undo = held(&slot);

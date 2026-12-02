@@ -5,26 +5,22 @@
 //!
 //! Each handle is freely [`Clone`], holds no borrow on the composition
 //! cache, and re-acquires state from the [`Stage`] per call. They are
-//! returned by [`Stage`]'s authoring methods so callers can chain
+//! returned by [`Stage`]'s authoring methods so callers can make
 //! composed-scene edits without dropping to the Sdf tier.
 //!
-//! # Fluent setters
+//! # Setters
 //!
-//! Setters take `self` by value and return `Self`. Chaining writes is a
-//! single statement that ends with the final handle bound:
+//! Setters borrow the handle and return `Result<(), StageAuthoringError>`, as
+//! C++ `UsdPrim`'s `const` setters return a `bool`:
 //!
 //! ```no_run
 //! use openusd::{usd, vt};
 //!
 //! let stage = usd::Stage::builder().in_memory("anon.usda").unwrap();
-//! let mesh = stage
-//!     .define_prim("/World/Mesh").unwrap()
-//!     .set_type_name("Mesh").unwrap()
-//!     .set_kind("component").unwrap();
-//! let radius = mesh
-//!     .create_attribute("radius", "double").unwrap()
-//!     .set(vt::Value::Double(1.0)).unwrap();
-//! # let _ = radius;
+//! let mesh = stage.define_typed_prim("/World/Mesh", "Mesh").unwrap();
+//! mesh.set_kind("component").unwrap();
+//! let radius = mesh.create_attribute("radius", "double").unwrap();
+//! radius.set(vt::Value::Double(1.0)).unwrap();
 //! ```
 //!
 //! Each setter does its own short `borrow_mut` on the composition cache and
@@ -108,7 +104,7 @@ impl Prim {
     }
 
     /// Set the prim's `typeName` field on the edit target's layer.
-    pub fn set_type_name(self, name: impl Into<String>) -> Result<Self, StageAuthoringError> {
+    pub fn set_type_name(&self, name: impl Into<String>) -> Result<(), StageAuthoringError> {
         let name = name.into();
         self.edit(|spec| {
             spec.set_type_name(name);
@@ -117,7 +113,7 @@ impl Prim {
     }
 
     /// Set the prim's `specifier` (C++ `UsdPrim::SetSpecifier`).
-    pub fn set_specifier(self, specifier: sdf::Specifier) -> Result<Self, StageAuthoringError> {
+    pub fn set_specifier(&self, specifier: sdf::Specifier) -> Result<(), StageAuthoringError> {
         self.edit(|spec| {
             spec.set_specifier(specifier);
             Ok(())
@@ -125,7 +121,7 @@ impl Prim {
     }
 
     /// Set the prim's `active` flag.
-    pub fn set_active(self, active: bool) -> Result<Self, StageAuthoringError> {
+    pub fn set_active(&self, active: bool) -> Result<(), StageAuthoringError> {
         self.edit(|spec| {
             spec.set_active(active);
             Ok(())
@@ -133,7 +129,7 @@ impl Prim {
     }
 
     /// Set the prim's `kind` metadata.
-    pub fn set_kind(self, kind: impl Into<String>) -> Result<Self, StageAuthoringError> {
+    pub fn set_kind(&self, kind: impl Into<String>) -> Result<(), StageAuthoringError> {
         let kind = kind.into();
         self.edit(|spec| {
             spec.set_kind(kind);
@@ -142,7 +138,7 @@ impl Prim {
     }
 
     /// Set the prim's `instanceable` flag.
-    pub fn set_instanceable(self, instanceable: bool) -> Result<Self, StageAuthoringError> {
+    pub fn set_instanceable(&self, instanceable: bool) -> Result<(), StageAuthoringError> {
         self.edit(|spec| {
             spec.set_instanceable(instanceable);
             Ok(())
@@ -163,7 +159,7 @@ impl Prim {
     /// edit target when the target holds no spec for the prim, as C++
     /// `_CreatePrimSpecForEditing` does, so a prim defined only on a weaker
     /// layer takes the opinion on the current target.
-    pub fn add_applied_schema(self, name: impl Into<String>) -> Result<Self, StageAuthoringError> {
+    pub fn add_applied_schema(&self, name: impl Into<String>) -> Result<(), StageAuthoringError> {
         let name = name.into();
         self.edit(|spec| {
             spec.add_applied_schema(name)?;
@@ -188,7 +184,7 @@ impl Prim {
     /// schema data is registered. The authoring itself, including the prim
     /// validity it demands, is
     /// [`add_applied_schema`](Self::add_applied_schema).
-    pub fn apply_api(self, name: impl Into<Token>) -> Result<Self, StageAuthoringError> {
+    pub fn apply_api(&self, name: impl Into<Token>) -> Result<(), StageAuthoringError> {
         let name = name.into();
         self.stage.schema_registry().check_applied_name(&name)?;
         self.add_applied_schema(name)
@@ -281,7 +277,7 @@ impl Prim {
     /// A value of another type than the field holds is converted to it where
     /// nothing is lost (an `int` 1 to a `bool`, a string to a `token`), and is
     /// [`StageAuthoringError::ValueType`] otherwise.
-    pub fn set_metadata(self, key: &'static str, value: impl Into<vt::Value>) -> Result<Self, StageAuthoringError> {
+    pub fn set_metadata(&self, key: &'static str, value: impl Into<vt::Value>) -> Result<(), StageAuthoringError> {
         super::authoring::check_reserved(sdf::SpecType::Prim, key)?;
         let value = self.stage.metadata_to_spec(&self.path, key, value.into())?;
         self.edit(|spec| {
@@ -294,7 +290,7 @@ impl Prim {
     /// Mirrors C++ `UsdObject::ClearMetadata` for a prim.
     ///
     /// Only the local opinion goes away; one on a weaker layer still composes.
-    pub fn clear_metadata(self, key: &'static str) -> Result<Self, StageAuthoringError> {
+    pub fn clear_metadata(&self, key: &'static str) -> Result<(), StageAuthoringError> {
         super::authoring::check_reserved(sdf::SpecType::Prim, key)?;
         self.erase_local(key)
     }
@@ -340,7 +336,7 @@ impl Prim {
     ///
     /// `key` is `&'static str` for the same change-tracking reason as
     /// [`set_metadata`](Self::set_metadata).
-    pub fn update_metadata<F>(self, key: &'static str, f: F) -> Result<Self, StageAuthoringError>
+    pub fn update_metadata<F>(&self, key: &'static str, f: F) -> Result<(), StageAuthoringError>
     where
         F: FnOnce(Option<vt::Value>) -> Option<vt::Value>,
     {
@@ -352,14 +348,14 @@ impl Prim {
         let held = local.clone();
         let value = f(local);
         if value == held {
-            return Ok(self);
+            return Ok(());
         }
         let Some(value) = value else {
             return self.erase_local(key);
         };
         let value = self.stage.coerce_metadata(key, value)?;
         if held.as_ref() == Some(&value) {
-            return Ok(self);
+            return Ok(());
         }
         self.edit(|spec| {
             spec.set(key, value);
@@ -372,14 +368,14 @@ impl Prim {
     /// about stays absent from it, and the pseudo-root, whose fields are the
     /// layer's own metadata, is no more clearable here than it is
     /// authorable.
-    fn erase_local(self, key: &str) -> Result<Self, StageAuthoringError> {
+    fn erase_local(&self, key: &str) -> Result<(), StageAuthoringError> {
         self.stage.with_target_layer_at(&self.path, |layer, path| {
             if let Some(mut spec) = sdf::PrimSpecMut::get(layer.data_mut(), path) {
                 spec.erase(key);
             }
             Ok(())
         })?;
-        Ok(self)
+        Ok(())
     }
 
     /// Author an attribute spec named `name` under this prim (C++
@@ -584,7 +580,7 @@ impl Prim {
     /// C++ `UsdPrim::IsA`.
     ///
     /// Derivation is read from the stage's
-    /// [`SchemaRegistry`](super::SchemaRegistry), so a query against an
+    /// [`SchemaRegistry`], so a query against an
     /// abstract ancestor (`Boundable`, `Imageable`) answers for the concrete
     /// types under it, and a type resolved through `fallbackPrimTypes` answers
     /// for the type it resolved to.
@@ -743,7 +739,7 @@ impl Prim {
     /// the definition they compose to. Mirrors C++ `UsdPrim::GetPrimTypeInfo`.
     ///
     /// Shared with every prim of the same type, and valid for as long as the
-    /// stage's [`SchemaRegistry`](super::SchemaRegistry) lives.
+    /// stage's [`SchemaRegistry`] lives.
     pub fn prim_type_info(&self) -> Result<Arc<PrimTypeInfo>> {
         self.stage.prim_type_info(&self.path)
     }
@@ -1008,7 +1004,7 @@ impl Prim {
     /// Returns a handle to this prim's composition index (C++
     /// `UsdPrim::GetPrimIndex`), through which the composition graph and composed
     /// child names + prohibited names are reachable. See
-    /// [`PrimIndexRef`](crate::usd::PrimIndexRef).
+    /// [`PrimIndexRef`].
     pub fn prim_index(&self) -> PrimIndexRef {
         PrimIndexRef::new(&self.stage, self.path.clone())
     }
@@ -1096,6 +1092,12 @@ impl Prim {
     /// assert_eq!(paths, ["/World/Set", "/World/Set/Chair", "/World/Cast"]);
     /// # Ok::<(), openusd::Error>(())
     /// ```
+    //
+    // TODO(rayon): the range composes each prim as it is pulled, one at a
+    // time. A prefetch ahead of it (`pcp::IndexCache::prefetch`, as
+    // `Stage::traverse` runs) would compose, and load layers for, prims a
+    // caller that stops early never pulls; composing on the thread pool needs
+    // a prefetch bounded by what the range has been asked for.
     pub fn filtered_descendants(&self, predicate: PrimPredicate) -> Result<PrimRange> {
         let mut stack = self.stage.filtered_children(&self.path, predicate, None)?;
         stack.reverse();
@@ -1434,13 +1436,12 @@ impl Prim {
 
     /// Run `f` on this prim's spec on the edit target's layer — an `over`
     /// authored there, with `over` ancestors, when the layer holds none (C++
-    /// `_CreatePrimSpecForEditing`, behind every prim-handle write) — and
-    /// return `self` for chaining. The layer records whatever fields `f`
-    /// writes. A prim nothing composes is
+    /// `_CreatePrimSpecForEditing`, behind every prim-handle write). The layer
+    /// records whatever fields `f` writes. A prim nothing composes is
     /// [`StageAuthoringError::PrimNotValid`]; a spec of another kind at the
     /// path is reported by [`sdf::PrimSpec::over`]. Under a variant edit
     /// target the spec is the variant's (`/Prim{set=sel}`).
-    pub(super) fn edit<F>(self, f: F) -> Result<Self, StageAuthoringError>
+    pub(super) fn edit<F>(&self, f: F) -> Result<(), StageAuthoringError>
     where
         F: FnOnce(&mut sdf::PrimSpecMut<'_>) -> Result<(), StageAuthoringError>,
     {
@@ -1449,7 +1450,7 @@ impl Prim {
             let mut spec = sdf::PrimSpec::over(layer.data_mut(), path)?;
             f(&mut spec)
         })?;
-        Ok(self)
+        Ok(())
     }
 }
 
@@ -1703,10 +1704,17 @@ impl VariantSets {
         self.prim.variant_set(name)
     }
 
+    /// Declare variant set `name` at the back of the prim's prepended
+    /// `variantSetNames`, where C++ `AddVariantSet` puts one unless told
+    /// otherwise; see [`add_at`](Self::add_at).
+    pub fn add(&self, name: impl Into<String>) -> Result<VariantSet, StageAuthoringError> {
+        self.add_at(name, ListPosition::default())
+    }
+
     /// Declare variant set `name` on the edit target, at `position` in the
     /// prim's `variantSetNames`, and create its spec (C++
     /// `UsdVariantSets::AddVariantSet`).
-    pub fn add(&self, name: impl Into<String>, position: ListPosition) -> Result<VariantSet, StageAuthoringError> {
+    pub fn add_at(&self, name: impl Into<String>, position: ListPosition) -> Result<VariantSet, StageAuthoringError> {
         let set = self.get(name);
         set.declare(position, None)?;
         Ok(set)
@@ -1746,10 +1754,17 @@ impl VariantSet {
         &self.name
     }
 
+    /// Create variant `name`, putting the set at the back of the edit target's
+    /// prepended `variantSetNames`, where C++ `AddVariant` puts it unless told
+    /// otherwise; see [`add_variant_at`](Self::add_variant_at).
+    pub fn add_variant(&self, name: &str) -> Result<(), StageAuthoringError> {
+        self.add_variant_at(name, ListPosition::default())
+    }
+
     /// Put the set at `position` in the edit target's `variantSetNames`, a set
     /// listed there already moving to it, and create variant `name`, both on
     /// the prim's spec there (C++ `UsdVariantSet::AddVariant`).
-    pub fn add_variant(&self, name: &str, position: ListPosition) -> Result<(), StageAuthoringError> {
+    pub fn add_variant_at(&self, name: &str, position: ListPosition) -> Result<(), StageAuthoringError> {
         self.declare(position, Some(name))
     }
 
@@ -1775,7 +1790,6 @@ impl VariantSet {
     /// selection: that is [`clear_selection`](Self::clear_selection)'s.
     pub fn set_selection(&self, selection: &str) -> Result<(), StageAuthoringError> {
         self.prim
-            .clone()
             .edit(|spec| Ok(spec.set_variant_selection(&self.name, selection)?))?;
         Ok(())
     }
@@ -1783,18 +1797,14 @@ impl VariantSet {
     /// Drop the edit target's selection, so a weaker one composes (C++
     /// `UsdVariantSet::ClearVariantSelection`).
     pub fn clear_selection(&self) -> Result<(), StageAuthoringError> {
-        self.prim
-            .clone()
-            .edit(|spec| Ok(spec.clear_variant_selection(&self.name)?))?;
+        self.prim.edit(|spec| Ok(spec.clear_variant_selection(&self.name)?))?;
         Ok(())
     }
 
     /// Select no variant on the edit target, hiding weaker selections (C++
     /// `UsdVariantSet::BlockVariantSelection`).
     pub fn block_selection(&self) -> Result<(), StageAuthoringError> {
-        self.prim
-            .clone()
-            .edit(|spec| Ok(spec.block_variant_selection(&self.name)?))?;
+        self.prim.edit(|spec| Ok(spec.block_variant_selection(&self.name)?))?;
         Ok(())
     }
 
@@ -1816,21 +1826,22 @@ impl VariantSet {
         };
         let stage = &self.prim.stage;
         let current = stage.edit_target();
-        let requested = layer.unwrap_or(current.layer_identifier());
         // The local layer's own identifier, whichever spelling named it.
-        let local = stage
-            .edit_target_for_local_layer(requested)
-            .ok_or_else(|| StageAuthoringError::LayerNotFound {
-                layer: requested.to_string(),
-            })?;
+        let local = match layer {
+            Some(name) => stage.edit_target_for_local_layer(name),
+            None => stage.edit_target_for_local(current.target_layer()),
+        }
+        .ok_or_else(|| StageAuthoringError::LayerNotFound {
+            layer: layer.unwrap_or(current.layer_identifier()).to_string(),
+        })?;
         let spec =
             current
                 .map_to_spec_path(self.prim.path())
                 .ok_or_else(|| StageAuthoringError::OutsideEditTarget {
                     path: self.prim.path().clone(),
                 })?;
-        Ok(EditTarget::for_local_direct_variant(
-            local.layer_identifier(),
+        Ok(EditTarget::variant_of(
+            &local,
             spec.append_variant_selection(&self.name, &selection)?,
         )?)
     }
@@ -1847,7 +1858,7 @@ impl VariantSet {
     /// create its spec, with the spec of `variant` in it where one is named
     /// (C++ `UsdVariantSet::_AddVariantSet`).
     fn declare(&self, position: ListPosition, variant: Option<&str>) -> Result<(), StageAuthoringError> {
-        self.prim.clone().edit(|spec| {
+        self.prim.edit(|spec| {
             spec.add_variant_set(&self.name)?;
             spec.edit_list(sdf::FieldKey::VariantSetNames, |names| {
                 list_edit::insert(names, self.name.clone(), position);
@@ -1941,6 +1952,7 @@ mod tests {
 
     use crate::sdf;
     use crate::tf::Token;
+    use crate::usd::Property;
     use crate::usd::stage::tests::stage;
     use crate::usd::{
         ApplyApiError, Attribute, Object, PrimPredicate, PrimRange, PrimStatus, Relationship, SchemaRegistry, Stage,
@@ -2035,7 +2047,7 @@ mod tests {
         walk.prune_children();
         assert!(walk.next().is_none());
 
-        a.clone().set_active(false)?;
+        a.set_active(false)?;
         assert_eq!(
             paths(a.filtered_subtree(PrimPredicate::DEFAULT)?)?,
             Vec::<String>::new()
@@ -2127,11 +2139,11 @@ mod tests {
         let prim = stage.define_prim("/Light")?;
         assert!(prim.prim_definition()?.is_empty());
 
-        let prim = prim.set_type_name("DistantLight")?;
+        prim.set_type_name("DistantLight")?;
         assert!(prim.prim_definition()?.has_property(&Token::new("inputs:angle")));
 
         // Applying a schema recomposes the definition on the next read.
-        let prim = prim.add_applied_schema("CollectionAPI:render")?;
+        prim.add_applied_schema("CollectionAPI:render")?;
         let definition = prim.prim_definition()?;
         assert_eq!(
             definition.attribute_fallback(&Token::new("collection:render:expansionRule")),
@@ -2147,7 +2159,7 @@ mod tests {
     #[test]
     fn schema_properties_are_enumerated() -> Result<()> {
         let stage = schema_stage()?;
-        let prim = stage.define_prim("/Sun")?.set_type_name("DistantLight")?;
+        let prim = stage.define_typed_prim("/Sun", "DistantLight")?;
         prim.create_attribute("authored", "double")?;
 
         // Authored and declared names sort together, and a property appears
@@ -2194,7 +2206,7 @@ mod tests {
     #[test]
     fn authored_properties_by_kind() -> Result<()> {
         let stage = schema_stage()?;
-        let prim = stage.define_prim("/Sun")?.set_type_name("DistantLight")?;
+        let prim = stage.define_typed_prim("/Sun", "DistantLight")?;
         prim.create_attribute("authored", "double")?;
         prim.create_relationship("authoredRel")?;
 
@@ -2223,7 +2235,7 @@ mod tests {
     #[test]
     fn enumeration_ignores_unknown_schemas() -> Result<()> {
         let stage = stage()?;
-        let prim = stage.define_prim("/Sun")?.set_type_name("DistantLight")?;
+        let prim = stage.define_typed_prim("/Sun", "DistantLight")?;
         prim.create_attribute("authored", "double")?;
 
         // The default registry knows no schemas, so only authored properties
@@ -2308,10 +2320,8 @@ mod tests {
     #[test]
     fn type_identity_without_definitions() -> Result<()> {
         let stage = stage()?;
-        stage
-            .define_prim("/Sun")?
-            .set_type_name("DistantLight")?
-            .add_applied_schema("UnknownAPI:render")?;
+        let prim = stage.define_typed_prim("/Sun", "DistantLight")?;
+        prim.add_applied_schema("UnknownAPI:render")?;
 
         // A registry knowing neither name means an empty *definition*, not an
         // empty identity — two unrelated types must not share one.
@@ -2464,7 +2474,9 @@ mod tests {
         // The prim exists only on the weaker layer; applying a schema and
         // setting a field both author an `over` on the edit target (the root
         // layer) carrying the opinion.
-        stage.prim("/Sun")?.apply_api("LightAPI")?.set_kind("component")?;
+        let prim = stage.prim("/Sun")?;
+        prim.apply_api("LightAPI")?;
+        prim.set_kind("component")?;
         assert!(stage.prim("/Sun")?.has_api_schema("LightAPI")?);
         assert_eq!(stage.prim("/Sun")?.kind()?.as_deref(), Some("component"));
         let over = stage.root_layer().prim("/Sun")?.expect("an over on the edit target");
@@ -2515,11 +2527,10 @@ mod tests {
     #[test]
     fn instances_per_schema() -> Result<()> {
         let stage = schema_stage()?;
-        stage
-            .define_prim("/W")?
-            .add_applied_schema("CollectionAPI:render")?
-            .add_applied_schema("CollectionAPI:proxy")?
-            .add_applied_schema("CollectionAPI:")?; // names no instance
+        let prim = stage.define_prim("/W")?;
+        prim.add_applied_schema("CollectionAPI:render")?;
+        prim.add_applied_schema("CollectionAPI:proxy")?;
+        prim.add_applied_schema("CollectionAPI:")?; // names no instance
 
         // The instances of the named schema, in `api_schemas` order.
         assert_eq!(
@@ -2542,10 +2553,8 @@ mod tests {
     #[test]
     fn has_api_in_family_instance() -> Result<()> {
         let stage = schema_stage()?;
-        stage
-            .define_prim("/Sun")?
-            .set_type_name("DistantLight")?
-            .apply_api("CollectionAPI:render")?;
+        let prim = stage.define_typed_prim("/Sun", "DistantLight")?;
+        prim.apply_api("CollectionAPI:render")?;
 
         // Any instance answers for the family; a named one has to match. Both
         // the instance the prim applies and the `lightLink` one it inherits
@@ -2604,10 +2613,8 @@ mod tests {
         // The core family declares neither name, so both are placed by their
         // spelling alone.
         let stage = stage()?;
-        stage
-            .define_prim("/New")?
-            .set_type_name("DomeLight_1")?
-            .add_applied_schema("CollectionAPI:render")?;
+        let prim = stage.define_typed_prim("/New", "DomeLight_1")?;
+        prim.add_applied_schema("CollectionAPI:render")?;
 
         // The prim query and the views' gate place a prim the same way, so
         // filtering a traversal cannot drop what a view would accept.
@@ -2646,10 +2653,8 @@ mod tests {
         let stage = schema_stage()?;
         // `DistantLight` builds in `LightAPI`, so authoring a second version of
         // that family conflicts and composition keeps the built-in.
-        stage
-            .define_prim("/Sun")?
-            .set_type_name("DistantLight")?
-            .add_applied_schema("LightAPI_2")?;
+        let prim = stage.define_typed_prim("/Sun", "DistantLight")?;
+        prim.add_applied_schema("LightAPI_2")?;
 
         let family = Token::new("LightAPI");
         assert_eq!(
@@ -2718,10 +2723,8 @@ mod tests {
     #[test]
     fn unknown_api_schemas_survive_a_known_one() -> Result<()> {
         let stage = schema_stage()?;
-        stage
-            .define_prim("/Sun")?
-            .set_type_name("DistantLight")?
-            .add_applied_schema("Unregistered")?;
+        let prim = stage.define_typed_prim("/Sun", "DistantLight")?;
+        prim.add_applied_schema("Unregistered")?;
 
         // Adding a schema the registry knows must not make an unknown one
         // disappear: the built-ins come first, then what is authored on top.
@@ -2754,7 +2757,7 @@ mod tests {
         assert_eq!(declared.variability(), sdf::Variability::Uniform);
 
         // A schema declares it, so an authored `custom` is ignored.
-        includes.clone().set_custom(true)?;
+        includes.set_custom(true)?;
         assert!(
             !stage
                 .prim("/Sun")?
@@ -2771,10 +2774,8 @@ mod tests {
 
         // `collection:lightLink:includes` is declared by the schema alone, so
         // authoring targets on it has to stamp the spec first.
-        let includes = stage
-            .prim("/Sun")?
-            .relationship("collection:lightLink:includes")
-            .set_targets(["/Sun"])?;
+        let includes = stage.prim("/Sun")?.relationship("collection:lightLink:includes");
+        includes.set_targets(["/Sun"])?;
         assert_eq!(includes.targets()?, vec![sdf::path("/Sun")?]);
         Ok(())
     }
@@ -2869,13 +2870,11 @@ mod tests {
     }
 
     #[test]
-    fn prim_chain() -> Result<()> {
+    fn prim_field_setters() -> Result<()> {
         let stage = stage()?;
-        stage
-            .define_prim("/World")?
-            .set_type_name("Xform")?
-            .set_kind("group")?
-            .set_active(true)?;
+        let prim = stage.define_typed_prim("/World", "Xform")?;
+        prim.set_kind("group")?;
+        prim.set_active(true)?;
         assert_eq!(
             stage.field::<vt::Value>("/World", sdf::FieldKey::TypeName)?,
             Some(vt::Value::Token("Xform".into())),
@@ -2887,7 +2886,8 @@ mod tests {
     #[test]
     fn add_api_schema() -> Result<()> {
         let stage = stage()?;
-        let prim = stage.define_prim("/World")?.add_applied_schema("MaterialBindingAPI")?;
+        let prim = stage.define_prim("/World")?;
+        prim.add_applied_schema("MaterialBindingAPI")?;
         assert_eq!(
             stage.prim(prim.path())?.api_schemas()?,
             vec![Token::from("MaterialBindingAPI")]
@@ -2910,10 +2910,9 @@ mod tests {
             Ok(())
         })?;
 
-        stage
-            .override_prim("/World")?
-            .add_applied_schema("ExistingAPI")?
-            .add_applied_schema("NewAPI")?;
+        let prim = stage.override_prim("/World")?;
+        prim.add_applied_schema("ExistingAPI")?;
+        prim.add_applied_schema("NewAPI")?;
 
         let op = stage
             .root_layer()
@@ -3085,7 +3084,7 @@ mod tests {
         assert_eq!(prim.authored_property_names()?, sorted);
 
         let order = vec![Token::from("primvars:skel:weights"), Token::from("points")];
-        let prim = prim.set_metadata("propertyOrder", vt::Value::TokenVec(order))?;
+        prim.set_metadata("propertyOrder", vt::Value::TokenVec(order))?;
         // The ordered names move to the front, and the rest keep their sorted
         // order after them.
         let expected = [
@@ -3105,7 +3104,8 @@ mod tests {
     #[test]
     fn namespace_keeps_property_order() -> Result<()> {
         let order = vec![Token::from("primvars:skel:weights"), Token::from("primvars:st")];
-        let prim = namespaced()?.set_metadata("propertyOrder", vt::Value::TokenVec(order))?;
+        let prim = namespaced()?;
+        prim.set_metadata("propertyOrder", vt::Value::TokenVec(order))?;
         let expected = ["primvars:skel:weights", "primvars:st"];
         assert_eq!(names(&prim.attributes_in_namespace("primvars")?), expected);
         assert_eq!(names(&prim.authored_attributes_in_namespace("primvars")?), expected);
@@ -3129,9 +3129,9 @@ mod tests {
         let stage = stage()?;
         let prim = stage.define_prim("/World")?;
         assert_eq!(prim.doc()?, None);
-        let prim = prim.set_doc("The world.")?;
+        prim.set_doc("The world.")?;
         assert_eq!(prim.doc()?.as_deref(), Some("The world."));
-        let prim = prim.clear_doc()?;
+        prim.clear_doc()?;
         assert_eq!(prim.doc()?, None);
         Ok(())
     }

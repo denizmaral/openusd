@@ -18,21 +18,23 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::mem;
+use std::slice;
 
 use rustc_hash::FxHashSet;
 
 use crate::sdf::{self, Path};
+use crate::tf::{self, par::*};
 
 use super::prim_index::{PrimIndex, registers_site};
 use super::prim_indexer::ExprVarDeps;
-use super::{LayerGraph, LayerId, LayerStackId};
+use super::{GraphState, LayerId, LayerStackId};
 
 #[derive(Debug, Default)]
 pub(super) struct Dependencies {
     /// `per_stack[stack][site_path]` = prim index paths that read this site
     /// through a node composing against `stack`. A change to a layer reaches
     /// the sites of every stack holding it
-    /// ([`LayerGraph::stacks_using`]).
+    /// ([`stacks_using`](super::layer_graph::GraphState::stacks_using)).
     ///
     /// The inner map is an [`sdf::PathTable`] so
     /// [`subtree_lookup`](Self::subtree_lookup) is a subtree walk rather than a
@@ -40,27 +42,30 @@ pub(super) struct Dependencies {
     per_stack: HashMap<LayerStackId, sdf::PathTable<Vec<Path>>>,
     /// Reverse map for cheap removal: `prim_index_path` → list of (stack, site)
     /// it registered. Avoids re-walking the index when invalidating.
+    ///
+    /// Its keys are also the layer-agnostic registrations of the prims, each
+    /// observing exactly its own path: every registered prim has an entry,
+    /// so an empty or cache-miss index stays findable when a spec is first
+    /// authored at its path on a layer its graph does not yet touch; one
+    /// entry per prim covers that prim on every layer.
     by_prim: sdf::PathMap<Vec<(LayerStackId, Path)>>,
-    /// Layer-agnostic set of prim-index paths, each observing exactly its own
-    /// path. A prim self-registers here so an empty or cache-miss index stays
-    /// findable when a spec is first authored at its path on a layer its graph
-    /// does not yet touch; one entry per prim covers that prim on every layer.
-    by_path: sdf::PathSet,
-    /// Prim-index paths with a dependency node composing against the stage
-    /// root layer stack, the self-Root edge included. A change to a layer of the
-    /// root stack reaches these ([`indices_for_layers`](Self::indices_for_layers));
-    /// a change to another stack reaches the indices in its
-    /// [`by_stack`](Self::by_stack) entry. A muted reference/payload target
-    /// reached by nothing is tracked by canonical identifier in
+    /// Prim-index paths with a dependency node composing against the stage root
+    /// layer stack, the self-Root edge included. A change to a layer of the
+    /// root stack reaches these
+    /// ([`indices_for_layers`](Self::indices_for_layers)); a change to another
+    /// stack reaches the indices in its [`by_stack`](Self::by_stack) entry. A
+    /// muted reference/payload target reached by nothing is tracked by
+    /// canonical identifier in
     /// [`by_muted_canonical`](Self::by_muted_canonical).
     root_users: sdf::PathSet,
-    /// Reverse `canonical muted identifier → prim-index-paths` map: which indices
-    /// depend on a reference/payload target's *mute state* without reaching it
-    /// through a live site. Two cases resolve to one key here — a target muted
-    /// before it ever loaded (never interned, so keyed by the canonical identifier
-    /// the mute matched), and one muted after loading (its stack emptied, grafting
-    /// no node, so keyed by the interned target root's identifier, which equals that
-    /// same canonical). Unmuting a target fans back to these indices
+    /// Reverse `canonical muted identifier → prim-index-paths` map: which
+    /// indices depend on a reference/payload target's *mute state* without
+    /// reaching it through a live site. Two cases resolve to one key here — a
+    /// target muted before it ever loaded (never interned, so keyed by the
+    /// canonical identifier the mute matched), and one muted after loading (its
+    /// stack emptied, grafting no node, so keyed by the interned target root's
+    /// identifier, which equals that same canonical). Unmuting a target fans
+    /// back to these indices
     /// ([`indices_for_mute_toggle`](Self::indices_for_mute_toggle)); muting a
     /// still-loaded target reaches its referrer through the stacks holding the
     /// target's layers.
@@ -69,31 +74,34 @@ pub(super) struct Dependencies {
     /// `by_muted_canonical`, for O(1) retraction on removal.
     by_prim_muted: sdf::PathMap<HashSet<String>>,
     /// Reverse `layer → prim-index-paths` map for `defaultPrim` consultation:
-    /// which indices resolved a reference or payload target through this layer's
-    /// default because the arc named no prim. Registered whether or not the layer
-    /// named one — an unresolved default grafts no node, so no site records it —
-    /// and read by [`prims_using_default_prim`](Self::prims_using_default_prim)
-    /// to evict exactly those indices when the field is edited.
+    /// which indices resolved a reference or payload target through this
+    /// layer's default because the arc named no prim. Registered whether or not
+    /// the layer named one — an unresolved default grafts no node, so no site
+    /// records it — and read by
+    /// [`prims_using_default_prim`](Self::prims_using_default_prim) to evict
+    /// exactly those indices when the field is edited.
     by_default_prim: HashMap<LayerId, sdf::PathSet>,
     /// The layers `prim_index_path` registered under in `by_default_prim`, for
     /// O(1) retraction on removal.
     by_prim_default_prim: sdf::PathMap<HashSet<LayerId>>,
-    /// Reverse `layer stack → prim-index-paths` map over the stacks each index's
-    /// dependency nodes compose against. An `expressionVariables` edit whose
-    /// stack delta demands a full resync — the variable source changed, or a
-    /// changed name is one of the stack's own sublayer dependencies — collects
-    /// its victims here (C++ resyncs every prim using the layer stack). The root
-    /// stack is never recorded: every prim composes in it, so its entry would
-    /// mirror every cached path; [`prims_for_stack`](Self::prims_for_stack)
-    /// answers for it with the pseudo-root instead.
+    /// Reverse `layer stack → prim-index-paths` map over the stacks each
+    /// index's dependency nodes compose against. An `expressionVariables` edit
+    /// whose stack delta demands a full resync — the variable source changed,
+    /// or a changed name is one of the stack's own sublayer dependencies —
+    /// collects its victims here (C++ resyncs every prim using the layer
+    /// stack). The root stack is never recorded: every prim composes in it, so
+    /// its entry would mirror every cached path;
+    /// [`prims_for_stack`](Self::prims_for_stack) answers for it with the
+    /// pseudo-root instead.
     by_stack: HashMap<LayerStackId, sdf::PathSet>,
     /// The stacks `prim_index_path` registered under — in
     /// [`by_stack`](Self::by_stack), [`by_stack_vars`](Self::by_stack_vars), or
     /// both — for O(1) retraction on removal. Absent for a prim with neither
     /// registration, the common arc-free, expression-free case.
     by_prim_stacks: sdf::PathMap<HashSet<LayerStackId>>,
-    /// Per-stack expression-variable dependencies: `by_stack_vars[stack][prim]` =
-    /// the variable names `prim`'s build read from `stack`'s composed set (C++
+    /// Per-stack expression-variable dependencies:
+    /// `by_stack_vars[stack][prim]` = the variable names `prim`'s build read
+    /// from `stack`'s composed set (C++
     /// `PcpExpressionVariablesDependencyData`). A variable edit that changes
     /// neither the stack's source nor its sublayer selection resyncs only the
     /// prims whose recorded names intersect the changed set
@@ -111,161 +119,142 @@ impl Dependencies {
         kept.extend(self.by_default_prim.keys());
     }
 
-    /// Register every `(layer stack, node.path)` site referenced by `index` as a
-    /// dependency of `prim_index_path`, together with the per-stack
-    /// expression-variable names its build read (`expr_var_deps`, from
-    /// [`BuildOutput::expr_var_deps`](super::prim_indexer::BuildOutput::expr_var_deps)).
-    /// Replaces any prior registration for the same prim. A site registers
-    /// once, for its node's stack. A change to any member layer of that stack
-    /// fans out to this prim.
-    ///
-    /// The implicit "self" edge — a Root node whose path equals the prim's
-    /// own path — is skipped to keep the map compact. C++
-    /// `PcpDependencyTypeRoot` follows the same rule.
-    pub(super) fn add(
-        &mut self,
-        prim_index_path: &Path,
-        index: &PrimIndex,
-        graph: &LayerGraph,
-        expr_var_deps: ExprVarDeps,
-    ) {
+    /// Registers `registration` as the dependencies of `prim_index_path`,
+    /// replacing any prior registration for the same prim. A change to any
+    /// member layer of a registered site's stack fans out to this prim.
+    pub(super) fn add(&mut self, prim_index_path: &Path, registration: Registration) {
         // Clear any previous registration before adding the new one.
         self.remove(prim_index_path);
-
-        // `seen` provides O(1) dedup as we walk graph nodes; the parallel
-        // `registered` Vec preserves insertion order for the reverse-map
-        // entry (the order is irrelevant to lookups but helps debug).
-        let mut seen: FxHashSet<(LayerStackId, Path)> = FxHashSet::default();
-        let mut registered: Vec<(LayerStackId, Path)> = Vec::new();
-        // Whether a node composes against the root stack, the self-Root edge the
-        // site map skips included.
-        let mut root_user = false;
-        // The layer stacks this index composes against, for the two stack-keyed
-        // maps and their shared retraction. The root stack is left implicit:
-        // every prim composes in it, so recording it in `by_stack` would mirror
-        // the whole cache per prim; `prims_for_stack` answers for it with the
-        // pseudo-root instead.
-        let mut stacks: HashSet<LayerStackId> = HashSet::new();
-        // Include the culled nodes the graph keeps and inert relocation-source
-        // nodes: authoring a spec at such a site must invalidate this prim so the
-        // node un-culls / re-relocates on recomposition. A culled node the graph
-        // erased still read its site: a spec authored there can bring it back
-        // (C++ `PcpCulledDependency`).
-        let live = index.dependency_nodes().map(|node| {
-            debug_assert!(
-                !node.layer_id().is_valid() || graph.stack_contains(node.layer_stack_id(), node.layer_id()),
-                "a node's representative layer is a member of its stack, so the stack lookups reach it",
-            );
-            // The site map skips the self-Root edge to stay compact;
-            // `root_users` keeps it (the prim reads its own root stack).
-            (
-                node.layer_stack_id(),
-                node.path(),
-                registers_site(node, prim_index_path),
-            )
-        });
-        let erased = index
-            .culled_dependencies()
-            .iter()
-            .map(|culled| (culled.layer_stack, &culled.site, true));
-        for (stack, path, registers) in live.chain(erased) {
-            if stack == LayerStackId::ROOT {
-                root_user = true;
-            } else {
-                stacks.insert(stack);
-            }
-            if !registers {
-                continue;
-            }
-            let key = (stack, path.clone());
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            registered.push(key);
+        for (stack, site) in &registration.sites {
             self.per_stack
-                .entry(stack)
+                .entry(*stack)
                 .or_default()
-                .get_or_insert_default(path)
+                .get_or_insert_default(site)
                 .push(prim_index_path.clone());
         }
-        if root_user {
-            self.root_users.insert(prim_index_path.clone());
-        }
-        // Fold the variable-reading stacks into the same retraction set — the
-        // root stack included here, since its per-prim names are the step-4
-        // lookup even though `by_stack` leaves it implicit.
-        for (stack, names) in expr_var_deps {
-            stacks.insert(stack);
-            self.by_stack_vars
-                .entry(stack)
-                .or_default()
-                .insert(prim_index_path.clone(), names);
-        }
-        for &stack in &stacks {
-            if stack != LayerStackId::ROOT {
-                self.by_stack.entry(stack).or_default().insert(prim_index_path.clone());
+        let entry = [(prim_index_path.clone(), registration)];
+        file_stacks(&mut self.by_stack, &entry);
+        file_keyed(
+            &entry,
+            &mut self.root_users,
+            &mut self.by_muted_canonical,
+            &mut self.by_default_prim,
+        );
+        file_owned(
+            entry,
+            &mut self.by_prim,
+            &mut self.by_prim_stacks,
+            &mut self.by_prim_muted,
+            &mut self.by_prim_default_prim,
+            &mut self.by_stack_vars,
+        );
+    }
+
+    /// [`add`](Self::add) for each prim of `batch`, in order. A batch of
+    /// [`PARALLEL_BATCH`](Self::PARALLEL_BATCH) prims or more, with threads
+    /// to share it ([`tf::par::is_parallel`]), files on the thread pool
+    /// ([`file_batch`](Self::file_batch)); a smaller one, or one without,
+    /// files each prim in turn.
+    pub(super) fn add_all(&mut self, batch: Vec<(Path, Registration)>) {
+        if batch.len() < Self::PARALLEL_BATCH || !tf::par::is_parallel() {
+            for (prim, registration) in batch {
+                self.add(&prim, registration);
             }
+            return;
         }
+        self.file_batch(batch);
+    }
 
-        // A reference/payload target this index depends on the mute state of but has
-        // no live site for: one muted before loading (never interned — its canonical
-        // identifier is in `NonSiteDeps::muted_unloaded`), or one muted after
-        // loading (its stack emptied, so it grafted no node — the interned target
-        // root, whose identifier is that same canonical). Register both by
-        // canonical identifier so unmuting the target fans back here, without
-        // counting it as reached.
-        let muted: HashSet<String> = index
-            .muted_unloaded_targets()
-            .iter()
-            .cloned()
-            .chain(
-                index
-                    .muted_external_targets()
-                    .iter()
-                    .map(|&t| graph.identifier(t).to_string()),
-            )
-            .collect();
-        for canonical in &muted {
-            self.by_muted_canonical
-                .entry(canonical.clone())
-                .or_default()
-                .insert(prim_index_path.clone());
-        }
+    /// The size from which [`add_all`](Self::add_all) files a batch on the
+    /// thread pool.
+    const PARALLEL_BATCH: usize = 64;
 
-        // Layers whose `defaultPrim` this index's composition consulted. Collected
-        // through a set because one target reached by both a `references` and a
-        // `payload` arc records twice.
-        let defaults: HashSet<LayerId> = index.default_prim_layers().iter().copied().collect();
-        for &layer in &defaults {
-            self.by_default_prim
-                .entry(layer)
-                .or_default()
-                .insert(prim_index_path.clone());
+    /// [`add`](Self::add) for each prim of `batch`, in order. Each group of
+    /// maps is filed in a pass of its own over the batch, in batch order, and
+    /// a site's dependents per layer stack, whose tables are independent, so
+    /// under the `rayon` feature the passes and the stacks run together on
+    /// the thread pool.
+    fn file_batch(&mut self, batch: Vec<(Path, Registration)>) {
+        debug_assert!(
+            batch.iter().map(|(prim, _)| prim).collect::<HashSet<_>>().len() == batch.len(),
+            "a batch registers each prim once"
+        );
+        // Removing and filing distinct prims touch disjoint entries, so the
+        // batch's prior registrations all leave before any filing.
+        for (prim, _) in &batch {
+            self.remove(prim);
         }
+        let Self {
+            per_stack,
+            by_prim,
+            root_users,
+            by_muted_canonical,
+            by_prim_muted,
+            by_default_prim,
+            by_prim_default_prim,
+            by_stack,
+            by_prim_stacks,
+            by_stack_vars,
+        } = self;
+        // The passes reading the batch. Its sites are grouped by stack a chunk
+        // of the batch per thread, each stack's chunks kept in batch order.
+        let group = || {
+            let chunks: Vec<_> = batch.chunks(batch.len().div_ceil(threads()).max(1)).collect();
+            let grouped: Vec<_> = chunks
+                .maybe_into_par_iter()
+                .map(|chunk| {
+                    let mut sites: HashMap<LayerStackId, Vec<(Path, Path)>> = HashMap::new();
+                    for (prim, registration) in chunk {
+                        for (stack, site) in &registration.sites {
+                            sites.entry(*stack).or_default().push((site.clone(), prim.clone()));
+                        }
+                    }
+                    sites
+                })
+                .collect();
+            let mut sites: HashMap<LayerStackId, Vec<Vec<(Path, Path)>>> = HashMap::new();
+            for (stack, pairs) in grouped.into_iter().flatten() {
+                sites.entry(stack).or_default().push(pairs);
+            }
+            sites
+        };
+        let stacks = || file_stacks(by_stack, &batch);
+        let keyed = || file_keyed(&batch, root_users, by_muted_canonical, by_default_prim);
+        let (sites, ((), ())) = tf::par::join(group, || tf::par::join(stacks, keyed));
 
-        self.by_prim.insert(prim_index_path.clone(), registered);
-        // The common arc-free, expression-free index registers under no stack
-        // (its only stack is the implicit root), so skip an empty entry.
-        if !stacks.is_empty() {
-            self.by_prim_stacks.insert(prim_index_path.clone(), stacks);
-        }
-        // The common unmuted index depends on no muted target, so skip an empty entry.
-        if !muted.is_empty() {
-            self.by_prim_muted.insert(prim_index_path.clone(), muted);
-        }
-        // Likewise the common index resolves no `defaultPrim`.
-        if !defaults.is_empty() {
-            self.by_prim_default_prim.insert(prim_index_path.clone(), defaults);
-        }
-
-        // Register the prim's own path once, independent of layer. Without
-        // this, cached misses (empty `PrimIndex`) and self-Root-only indices
-        // have no reverse-map entry, so an authoring change that names exactly
-        // this path on a layer the graph doesn't already touch cannot reach
-        // them. The per-layer lookups fold `by_path` in (see
-        // [`path_dependents`](Self::path_dependents)), so one layer-agnostic
-        // entry per prim keeps every layer covered.
-        self.by_path.insert(prim_index_path.clone());
+        // The passes consuming the batch. The touched stacks' tables leave
+        // the map while they are filed.
+        // TODO(rayon): a stack's table files its sites on one thread, so the
+        // batch's largest table, that of a stack many prims reference, bounds
+        // this pass; filing one table in parallel needs it split by namespace
+        // subtree.
+        let tables = || {
+            let filing: Vec<_> = sites
+                .into_iter()
+                .map(|(stack, sites)| (stack, per_stack.remove(&stack).unwrap_or_default(), sites))
+                .collect();
+            let filed: Vec<_> = filing
+                .maybe_into_par_iter()
+                .map(|(stack, mut table, sites)| {
+                    for (site, prim) in sites.into_iter().flatten() {
+                        table.get_or_insert_default(&site).push(prim);
+                    }
+                    (stack, table)
+                })
+                .collect();
+            per_stack.extend(filed);
+        };
+        let owned = || {
+            file_owned(
+                batch,
+                by_prim,
+                by_prim_stacks,
+                by_prim_muted,
+                by_prim_default_prim,
+                by_stack_vars,
+            );
+        };
+        tf::par::join(tables, owned);
     }
 
     /// Drop all registered `(layer stack, site)` entries for `prim_index_path`.
@@ -301,11 +290,13 @@ impl Dependencies {
 
     /// Retracts every registration of `prim_index_path` except its entries in
     /// the per-site dependent lists, and returns the sites whose lists name
-    /// it.
+    /// it, or `None` for a prim with no registration.
     fn retract(&mut self, prim_index_path: &Path) -> Option<Vec<(LayerStackId, Path)>> {
-        // Drop the prim's layer-agnostic self-registration so an eviction or
-        // rebuild leaves no stale `by_path` entry.
-        self.by_path.remove(prim_index_path);
+        // Every registered prim has a `by_prim` entry, empty or not
+        // (`file_owned`), so a prim without one has nothing else to retract:
+        // a first registration returns here. Removing it drops the prim's
+        // layer-agnostic self-registration too.
+        let sites = self.by_prim.remove(prim_index_path)?;
         self.root_users.remove(prim_index_path);
         // Retract the two reverse-keyed registrations: the muted targets it
         // depends on the state of, and the layers whose `defaultPrim` it
@@ -334,7 +325,7 @@ impl Dependencies {
                 }
             }
         }
-        self.by_prim.remove(prim_index_path)
+        Some(sites)
     }
 
     /// Keeps the dependents of `(stack, site)` that `keep` accepts, dropping
@@ -358,12 +349,12 @@ impl Dependencies {
         false
     }
 
-    /// The registered `(site, dependent)` pairs a change at `(layer_id,
-    /// site_path)` reaches — the site itself and every ancestor of it, each
-    /// paired with a prim index that reads it. Untranslated: this table holds no
-    /// composition graphs, so it cannot say what composed path a dependent is
-    /// affected at. [`IndexStore`](super::index_store::IndexStore) joins each
-    /// pair to the dependent's live index and translates there.
+    /// The registered `(site, dependent)` pairs a change at
+    /// `(layer_id, site_path)` reaches — the site itself and every ancestor of
+    /// it, each paired with a prim index that reads it. Untranslated: this
+    /// table holds no composition graphs, so it cannot say what composed path a
+    /// dependent is affected at. [`IndexStore`](super::index_store::IndexStore)
+    /// joins each pair to the dependent's live index and translates there.
     ///
     /// The ancestor walk matches C++ `Pcp_DidChangeDependents` (changes.cpp):
     /// an arc introduced at `/Foo` makes `/Foo/Bar`'s composed index depend
@@ -374,7 +365,7 @@ impl Dependencies {
     /// `layer_id` is paired with it once per stack.
     pub(super) fn ancestor_sites<'a>(
         &'a self,
-        graph: &'a LayerGraph,
+        graph: &'a GraphState,
         layer_id: LayerId,
         site_path: &'a Path,
     ) -> impl Iterator<Item = (&'a Path, &'a Path)> {
@@ -383,22 +374,11 @@ impl Dependencies {
             .flat_map(|(site, deps)| deps.iter().map(move |dep| (site, dep)))
     }
 
-    /// Whether `path` or an ancestor of it carries a layer-agnostic
-    /// [`by_path`](Self::by_path) self-registration, stopping at a
-    /// variant-selection boundary like [`ancestor_sites`](Self::ancestor_sites).
-    ///
-    /// A self-registration observes exactly its own path, so an ancestor holding
-    /// one says only that the changed path itself is affected — which is what
-    /// the caller contributes, at any depth.
-    pub(super) fn has_path_ancestor(&self, path: &Path) -> bool {
-        ancestors_to_variant_boundary(path).any(|p| self.by_path.contains(&p))
-    }
-
     /// Find prim indices whose graph reads exactly `(layer_id, site_path)`,
     /// with no ancestor or subtree walk. The spec-tier rescan uses this to
     /// reach the nodes sitting at that precise site whose `has_specs` flag an
     /// inert spec add or remove can flip.
-    pub(super) fn exact_lookup(&self, graph: &LayerGraph, layer_id: LayerId, site_path: &Path) -> Vec<Path> {
+    pub(super) fn exact_lookup(&self, graph: &GraphState, layer_id: LayerId, site_path: &Path) -> Vec<Path> {
         let per_stack = self
             .stack_tables(graph, layer_id)
             .filter_map(|map| map.get(site_path))
@@ -410,21 +390,29 @@ impl Dependencies {
         )
     }
 
+    /// Whether `prim`'s graph registers the site `(layer_id, site_path)`,
+    /// leaving its layer-agnostic self-registration out.
+    pub(super) fn registers(&self, graph: &GraphState, layer_id: LayerId, site_path: &Path, prim: &Path) -> bool {
+        self.stack_tables(graph, layer_id)
+            .any(|map| map.get(site_path).is_some_and(|deps| deps.contains(prim)))
+    }
+
     /// Find prim indices whose graph-derived dependency site is at or below
     /// `prefix` in `layer_index`.
     ///
     /// Used to fan out an invalidation downward to the cross-namespace
-    /// dependents a [`drop_index_subtrees`](super::IndexCache::drop_index_subtrees)
-    /// of `prefix` misses: a prim like `/World/Inst` whose own path lies outside
+    /// dependents a
+    /// [`drop_index_subtrees`](super::IndexCache::drop_index_subtrees) of
+    /// `prefix` misses: a prim like `/World/Inst` whose own path lies outside
     /// `prefix` but whose graph references `/Foo/Model` under it. Walks the
     /// `prefix` subtree of the dependency [`sdf::PathTable`] of each stack
     /// holding the layer.
     ///
-    /// The layer-agnostic [`by_path`](Self::by_path) self-registrations are not
-    /// folded in here: a prim whose only registration is its own path under
-    /// `prefix` is a namespace descendant of `prefix`, so the caller's
-    /// literal-path subtree drop already reaches it.
-    pub(super) fn subtree_lookup(&self, graph: &LayerGraph, layer_id: LayerId, prefix: &Path) -> Vec<Path> {
+    /// The layer-agnostic self-registrations ([`by_prim`](Self::by_prim))
+    /// are not folded in here: a prim whose only registration is its own
+    /// path under `prefix` is a namespace descendant of `prefix`, so the
+    /// caller's literal-path subtree drop already reaches it.
+    pub(super) fn subtree_lookup(&self, graph: &GraphState, layer_id: LayerId, prefix: &Path) -> Vec<Path> {
         Self::dedup_paths(
             self.stack_tables(graph, layer_id)
                 .flat_map(|map| map.subtree(prefix).flat_map(|(_, deps)| deps.as_slice())),
@@ -434,7 +422,7 @@ impl Dependencies {
     /// The site tables of the stacks holding `layer_id`.
     fn stack_tables<'a>(
         &'a self,
-        graph: &'a LayerGraph,
+        graph: &'a GraphState,
         layer_id: LayerId,
     ) -> impl Iterator<Item = &'a sdf::PathTable<Vec<Path>>> {
         graph
@@ -450,7 +438,7 @@ impl Dependencies {
     /// names by layers that stay members of the stacks the change restructures.
     /// A referrer that only *skipped* a muted target reaches it through
     /// [`indices_for_mute_toggle`](Self::indices_for_mute_toggle).
-    pub(super) fn indices_for_layers(&self, graph: &LayerGraph, affected: &HashSet<LayerId>) -> Vec<Path> {
+    pub(super) fn indices_for_layers(&self, graph: &GraphState, affected: &HashSet<LayerId>) -> Vec<Path> {
         let stacks: BTreeSet<LayerStackId> = affected.iter().flat_map(|&layer| graph.stacks_using(layer)).collect();
         Self::dedup_paths(self.stack_users(&stacks))
     }
@@ -511,32 +499,33 @@ impl Dependencies {
             .collect()
     }
 
-    /// Prim indices to invalidate when the layer with canonical identifier
-    /// `canonical` toggles muted state (from
-    /// [`MuteChange`](super::MuteChange)): the indices composing against one
-    /// of `stacks`, which held one of its affected layers before or after the
-    /// toggle (a still-loaded target reached before it), plus those that only
-    /// *skipped* the target and recorded it in `by_muted_canonical` (muted
-    /// before loading, or after its stack emptied). Deduplicated in one pass
-    /// over both streams.
-    pub(super) fn indices_for_mute_toggle(&self, stacks: &BTreeSet<LayerStackId>, canonical: &str) -> Vec<Path> {
-        let by_canonical = self.by_muted_canonical.get(canonical).into_iter().flatten();
+    /// Prim indices to invalidate when the entry muted under `keys` toggles
+    /// muted state (from [`MuteChange`](super::MuteChange)): the indices
+    /// composing against one of `stacks`, which held one of its affected
+    /// layers before or after the toggle (a still-loaded target reached
+    /// before it), plus those that only *skipped* the target and recorded
+    /// it in `by_muted_canonical` under one of `keys` (muted before loading,
+    /// or after its stack emptied). Deduplicated in one pass over both
+    /// streams.
+    pub(super) fn indices_for_mute_toggle(&self, stacks: &BTreeSet<LayerStackId>, keys: &[String]) -> Vec<Path> {
+        let by_canonical = keys.iter().filter_map(|key| self.by_muted_canonical.get(key)).flatten();
         Self::dedup_paths(self.stack_users(stacks).chain(by_canonical))
     }
 
     /// Prim indices that observe exactly `path`, independent of layer.
     ///
-    /// [`exact_lookup`](Self::exact_lookup) folds this in, as does the store's
-    /// `lookup_with_ancestors` through
-    /// [`has_path_ancestor`](Self::has_path_ancestor), so a first opinion
+    /// [`exact_lookup`](Self::exact_lookup) folds this in, so a first opinion
     /// authored at `path` reaches the prims registered there regardless of
     /// which layer carried it.
     fn path_dependents(&self, path: &Path) -> &[Path] {
-        self.by_path.get(path).map_or(&[], std::slice::from_ref)
+        self.by_prim
+            .get_key_value(path)
+            .map_or(&[], |(prim, _)| slice::from_ref(prim))
     }
 
-    /// Collects the deduplicated union of dependent paths, preserving first-seen
-    /// order. Callers flatten their per-site lists into one path stream.
+    /// Collects the deduplicated union of dependent paths, preserving
+    /// first-seen order. Callers flatten their per-site lists into one path
+    /// stream.
     fn dedup_paths<'a>(deps: impl Iterator<Item = &'a Path>) -> Vec<Path> {
         let mut out: Vec<Path> = Vec::new();
         let mut seen = HashSet::<&Path, sdf::PathHasher>::default();
@@ -549,13 +538,220 @@ impl Dependencies {
     }
 }
 
+/// What one composed prim index registers in [`Dependencies`]: a value
+/// derived from the index alone, so a build computes it wherever it runs and
+/// [`Dependencies::add`] only files it.
+#[derive(Debug, Default)]
+pub(super) struct Registration {
+    /// The `(layer stack, site path)` pairs the index's graph reads, each
+    /// once, in graph order.
+    sites: Vec<(LayerStackId, Path)>,
+    /// Whether a node composes against the root stack, the self-Root edge
+    /// the site list skips included.
+    root_user: bool,
+    /// The layer stacks the index composes against or read a variable from.
+    /// The root stack appears only for a variable read: every prim composes
+    /// in it, so [`Dependencies::prims_for_stack`] answers for it with the
+    /// pseudo-root.
+    stacks: HashSet<LayerStackId>,
+    /// The expression-variable names the build read, per stack.
+    vars: Vec<(LayerStackId, HashSet<String>)>,
+    /// The canonical identifiers of the muted reference and payload targets
+    /// the index depends on the mute state of.
+    muted: HashSet<String>,
+    /// The layers whose `defaultPrim` the composition consulted.
+    defaults: HashSet<LayerId>,
+}
+
+impl Registration {
+    /// Collects every `(layer stack, node.path)` site `index` references as a
+    /// dependency of `prim_index_path`, together with the per-stack
+    /// expression-variable names its build read (`expr_var_deps`, from
+    /// [`BuildOutput::expr_var_deps`](super::prim_indexer::BuildOutput::expr_var_deps)).
+    /// A site registers once, for its node's stack.
+    ///
+    /// The implicit "self" edge — a Root node whose path equals the prim's
+    /// own path — is skipped to keep the map compact. C++
+    /// `PcpDependencyTypeRoot` follows the same rule.
+    pub(super) fn of(
+        prim_index_path: &Path,
+        index: &PrimIndex,
+        graph: &GraphState,
+        expr_var_deps: ExprVarDeps,
+    ) -> Self {
+        // `seen` provides O(1) dedup as we walk graph nodes; `sites` keeps
+        // insertion order (irrelevant to lookups, but it helps debugging).
+        let mut seen: FxHashSet<(LayerStackId, Path)> = FxHashSet::default();
+        let mut sites: Vec<(LayerStackId, Path)> = Vec::new();
+        let mut root_user = false;
+        let mut stacks: HashSet<LayerStackId> = HashSet::new();
+        // Include the culled nodes the graph keeps and inert relocation-source
+        // nodes: authoring a spec at such a site must invalidate this prim so
+        // the node un-culls / re-relocates on recomposition. A culled node the
+        // graph erased still read its site: a spec authored there can bring it
+        // back (C++ `PcpCulledDependency`).
+        let live = index.dependency_nodes().map(|node| {
+            debug_assert!(
+                !node.layer_id().is_valid() || graph.stack_contains(node.layer_stack_id(), node.layer_id()),
+                "a node's representative layer is a member of its stack, so the stack lookups reach it",
+            );
+            // The site list skips the self-Root edge to stay compact;
+            // `root_user` keeps it (the prim reads its own root stack).
+            (
+                node.layer_stack_id(),
+                node.path(),
+                registers_site(node, prim_index_path),
+            )
+        });
+        let erased = index
+            .culled_dependencies()
+            .iter()
+            .map(|culled| (culled.layer_stack, &culled.site, true));
+        for (stack, path, registers) in live.chain(erased) {
+            if stack == LayerStackId::ROOT {
+                root_user = true;
+            } else {
+                stacks.insert(stack);
+            }
+            if !registers {
+                continue;
+            }
+            let key = (stack, path.clone());
+            if seen.insert(key.clone()) {
+                sites.push(key);
+            }
+        }
+        // Fold the variable-reading stacks into the same retraction set, the
+        // root stack included, since its per-prim names are what a targeted
+        // variable lookup reads even though `by_stack` leaves it implicit.
+        let vars: Vec<_> = expr_var_deps.into_iter().collect();
+        stacks.extend(vars.iter().map(|(stack, _)| *stack));
+
+        // A reference/payload target this index depends on the mute state of
+        // but has no live site for: one muted before loading (never interned —
+        // its canonical identifier is in `NonSiteDeps::muted_unloaded`), or one
+        // muted after loading (its stack emptied, so it grafted no node — the
+        // interned target root, muted under its location). Register both under
+        // the key their mute is kept under so unmuting the target fans back
+        // here, without counting it as reached.
+        let muted = index
+            .muted_unloaded_targets()
+            .iter()
+            .cloned()
+            .chain(
+                index
+                    .muted_external_targets()
+                    .iter()
+                    .map(|&t| graph.location(t).to_string()),
+            )
+            .collect();
+        // Collected through a set because one target reached by both a
+        // `references` and a `payload` arc records twice.
+        let defaults = index.default_prim_layers().iter().copied().collect();
+
+        Self {
+            sites,
+            root_user,
+            stacks,
+            vars,
+            muted,
+            defaults,
+        }
+    }
+}
+
+/// Files each prim of `entries` in `by_stack` under the stacks it composes
+/// against, the root stack aside.
+fn file_stacks(by_stack: &mut HashMap<LayerStackId, sdf::PathSet>, entries: &[(Path, Registration)]) {
+    for (prim, registration) in entries {
+        for &stack in &registration.stacks {
+            if stack != LayerStackId::ROOT {
+                by_stack.entry(stack).or_default().insert(prim.clone());
+            }
+        }
+    }
+}
+
+/// Files each prim of `entries` in [`Dependencies::root_users`] and the
+/// sets keyed by a muted target or a `defaultPrim` layer.
+fn file_keyed(
+    entries: &[(Path, Registration)],
+    root_users: &mut sdf::PathSet,
+    by_muted_canonical: &mut HashMap<String, sdf::PathSet>,
+    by_default_prim: &mut HashMap<LayerId, sdf::PathSet>,
+) {
+    for (prim, registration) in entries {
+        if registration.root_user {
+            root_users.insert(prim.clone());
+        }
+        for canonical in &registration.muted {
+            by_muted_canonical
+                .entry(canonical.clone())
+                .or_default()
+                .insert(prim.clone());
+        }
+        for &layer in &registration.defaults {
+            by_default_prim.entry(layer).or_default().insert(prim.clone());
+        }
+    }
+}
+
+/// Files the per-prim entries each registration of `entries` moves into:
+/// the sites and sets [`Dependencies::retract`] reads back, and the
+/// expression-variable names per stack.
+fn file_owned(
+    entries: impl IntoIterator<Item = (Path, Registration)>,
+    by_prim: &mut sdf::PathMap<Vec<(LayerStackId, Path)>>,
+    by_prim_stacks: &mut sdf::PathMap<HashSet<LayerStackId>>,
+    by_prim_muted: &mut sdf::PathMap<HashSet<String>>,
+    by_prim_default_prim: &mut sdf::PathMap<HashSet<LayerId>>,
+    by_stack_vars: &mut HashMap<LayerStackId, sdf::PathMap<HashSet<String>>>,
+) {
+    for (prim, registration) in entries {
+        let Registration {
+            sites,
+            stacks,
+            vars,
+            muted,
+            defaults,
+            ..
+        } = registration;
+        for (stack, names) in vars {
+            by_stack_vars.entry(stack).or_default().insert(prim.clone(), names);
+        }
+        // The common arc-free, expression-free index registers under no stack
+        // (its only stack is the implicit root), so skip an empty entry.
+        if !stacks.is_empty() {
+            by_prim_stacks.insert(prim.clone(), stacks);
+        }
+        // The common unmuted index depends on no muted target, so an empty
+        // entry is skipped.
+        if !muted.is_empty() {
+            by_prim_muted.insert(prim.clone(), muted);
+        }
+        // Likewise the common index resolves no `defaultPrim`.
+        if !defaults.is_empty() {
+            by_prim_default_prim.insert(prim.clone(), defaults);
+        }
+        // Filed even when empty: `retract` finds a registered prim by it, and
+        // the key registers the prim's own path, independent of layer.
+        // Without it, cached misses (empty `PrimIndex`) and self-Root-only
+        // indices have no reverse-map entry, so an authoring change that
+        // names exactly this path on a layer the graph doesn't already touch
+        // cannot reach them. The per-layer lookups fold the keys in (see
+        // [`Dependencies::path_dependents`]), so one layer-agnostic entry per
+        // prim keeps every layer covered.
+        by_prim.insert(prim, sites);
+    }
+}
+
 /// `path` and its ancestors, stopping where a variant selection ends the
 /// namespace chain (C++ `Pcp_Dependencies::ForEachDependencyOnSite`, USD mode).
 ///
 /// A variant-selection path is not a namespace child of the prim it sits under,
-/// so `/Model{lod=high}/Child` depends on opinions at `/Model{lod=high}` but not
-/// on those at `/Model`. The selection path is visited and then ends the walk;
-/// a `site_path` that is itself one yields only itself.
+/// so `/Model{lod=high}/Child` depends on opinions at `/Model{lod=high}` but
+/// not on those at `/Model`. The selection path is visited and then ends the
+/// walk; a `site_path` that is itself one yields only itself.
 fn ancestors_to_variant_boundary(path: &Path) -> impl Iterator<Item = Path> {
     let mut past_boundary = false;
     path.ancestors()
@@ -581,8 +777,11 @@ fn retract<K: Eq + Hash>(forward: &mut HashMap<K, sdf::PathSet>, reverse: &mut s
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use std::fmt::Debug;
+
     use super::*;
+    use crate::pcp::LayerGraph;
     use crate::pcp::LayerStackId;
     use crate::pcp::layer_graph::ExternalStack;
     use crate::pcp::mapping::MapFunction;
@@ -591,6 +790,18 @@ mod tests {
 
     fn p(s: &str) -> Path {
         Path::new(s).expect("valid path")
+    }
+
+    /// Whether `path` or an ancestor of it carries a layer-agnostic
+    /// self-registration (`by_prim`), stopping at a variant-selection
+    /// boundary like [`Dependencies::ancestor_sites`].
+    pub(in crate::pcp) fn has_path_ancestor(deps: &Dependencies, path: &Path) -> bool {
+        ancestors_to_variant_boundary(path).any(|p| deps.by_prim.contains_key(&p))
+    }
+
+    /// Registers `index`'s dependencies for `path`, as a cached build does.
+    fn add(deps: &mut Dependencies, path: &Path, index: &PrimIndex, graph: &GraphState, vars: ExprVarDeps) {
+        deps.add(path, Registration::of(path, index, graph, vars));
     }
 
     /// A layer graph of `n` sublayer-free in-memory layers, so the sublayer
@@ -605,7 +816,7 @@ mod tests {
 
     /// The dependent paths `ancestor_sites` reports for a site, deduplicated
     /// in first-seen order — what the table knows before any translation.
-    fn dependents(deps: &Dependencies, graph: &LayerGraph, layer: LayerId, site: &Path) -> Vec<Path> {
+    fn dependents(deps: &Dependencies, graph: &GraphState, layer: LayerId, site: &Path) -> Vec<Path> {
         let mut out: Vec<Path> = Vec::new();
         for (_, dep) in deps.ancestor_sites(graph, layer, site) {
             if !out.contains(dep) {
@@ -618,10 +829,10 @@ mod tests {
     fn make_index(g: &LayerGraph, prim_path: &Path, nodes: Vec<(ArcType, LayerId, Path)>) -> PrimIndex {
         let mut idx = PrimIndex::default();
         for (arc, layer_id, node_path) in nodes {
-            // The stack rooted at `layer_id` — `external_stack_id` resolves it to the
-            // root or a plain instance the graph minted for each sublayer-free layer.
-            // The fixture layers author no variables, so the root stack is the
-            // empty context every arc carries.
+            // The stack rooted at `layer_id` — `external_stack_id` resolves it
+            // to the root or a plain instance the graph minted for each
+            // sublayer-free layer. The fixture layers author no variables, so
+            // the root stack is the empty context every arc carries.
             let stack = match g.external_stack_id(layer_id, LayerStackId::ROOT) {
                 ExternalStack::Ready(id) => id,
                 ExternalStack::Demand => panic!("no minted stack for test layer {layer_id:?}"),
@@ -644,7 +855,7 @@ mod tests {
         let mut index = make_index(&g, &foo, vec![(ArcType::Root, l0, foo.clone())]);
         index.record_default_prim(l1);
         index.record_default_prim(l1);
-        deps.add(&foo, &index, &g, ExprVarDeps::default());
+        add(&mut deps, &foo, &index, &g, ExprVarDeps::default());
 
         assert_eq!(deps.prims_using_default_prim(l1), vec![foo.clone()]);
         assert!(deps.prims_using_default_prim(l0).is_empty(), "only the layer consulted");
@@ -664,13 +875,14 @@ mod tests {
         let (l0, l1) = (g.all_ids()[0], g.all_ids()[1]);
         let mut deps = Dependencies::default();
         let source = p("/Source");
-        // A prim whose only registration is its own path, on no particular layer.
+        // A prim whose only registration is its own path, on no particular
+        // layer.
         let bystander = make_index(&g, &source, vec![(ArcType::Root, l0, source.clone())]);
-        deps.add(&source, &bystander, &g, ExprVarDeps::default());
+        add(&mut deps, &source, &bystander, &g, ExprVarDeps::default());
         // A prim whose graph genuinely reads `/Source` on `l1`.
         let user = p("/User");
         let reader = make_index(&g, &user, vec![(ArcType::Reference, l1, source.clone())]);
-        deps.add(&user, &reader, &g, ExprVarDeps::default());
+        add(&mut deps, &user, &reader, &g, ExprVarDeps::default());
 
         assert_eq!(
             dependents(&deps, &g, l1, &source),
@@ -678,8 +890,8 @@ mod tests {
             "only the graph reader registers a site here"
         );
         assert!(
-            deps.has_path_ancestor(&source),
-            "the bystander's self-registration is what the invalidation lookup folds in"
+            has_path_ancestor(&deps, &source),
+            "the bystander keeps its self-registration"
         );
     }
 
@@ -687,7 +899,7 @@ mod tests {
     fn empty_index_self_path() {
         // An index with only a self-Root edge contributes no graph-derived
         // dependencies (the Root-at-own-path is intentionally skipped to keep
-        // the map compact). The layer-agnostic `by_path` entry ensures the
+        // the map compact). The layer-agnostic `by_prim` entry ensures the
         // prim path is still findable on every layer, so a first opinion
         // authored at `/Foo` invalidates it regardless of which layer carries
         // the change.
@@ -696,13 +908,13 @@ mod tests {
         let mut deps = Dependencies::default();
         let foo = p("/Foo");
         let index = make_index(&g, &foo, vec![(ArcType::Root, l0, foo.clone())]);
-        deps.add(&foo, &index, &g, ExprVarDeps::default());
+        add(&mut deps, &foo, &index, &g, ExprVarDeps::default());
         assert!(
             dependents(&deps, &g, l0, &foo).is_empty(),
             "the self-Root edge registers no site"
         );
         assert!(
-            deps.has_path_ancestor(&foo),
+            has_path_ancestor(&deps, &foo),
             "the layer-agnostic entry covers it instead"
         );
         assert_eq!(deps.exact_lookup(&g, l1, &foo), vec![foo.clone()]);
@@ -723,7 +935,7 @@ mod tests {
                 (ArcType::Reference, l1, there.clone()),
             ],
         );
-        deps.add(&here, &index, &g, ExprVarDeps::default());
+        add(&mut deps, &here, &index, &g, ExprVarDeps::default());
         assert_eq!(dependents(&deps, &g, l1, &there), vec![here.clone()]);
     }
 
@@ -739,14 +951,16 @@ mod tests {
         let mut deps = Dependencies::default();
 
         let local = p("/Local");
-        deps.add(
+        add(
+            &mut deps,
             &local,
             &make_index(&g, &local, vec![(ArcType::Root, l0, local.clone())]),
             &g,
             ExprVarDeps::default(),
         );
         let refp = p("/Ref");
-        deps.add(
+        add(
+            &mut deps,
             &refp,
             &make_index(
                 &g,
@@ -791,16 +1005,16 @@ mod tests {
                 (ArcType::Inherit, l0, arc_site.clone()),
             ],
         );
-        deps.add(&here, &index, &g, ExprVarDeps::default());
+        add(&mut deps, &here, &index, &g, ExprVarDeps::default());
         assert_eq!(dependents(&deps, &g, l0, &p("/X/Y/Child")), vec![here.clone()]);
         // The site itself reaches the dependent too.
         assert_eq!(dependents(&deps, &g, l0, &arc_site), vec![here]);
     }
 
     /// A variant selection ends the namespace chain: it is not a child of the
-    /// prim it sits under, so a change beneath `/Model{lod=high}` must not reach
-    /// a dependent registered on `/Model` (C++ `ForEachDependencyOnSite`, USD
-    /// mode). The selection path itself is still visited.
+    /// prim it sits under, so a change beneath `/Model{lod=high}` must not
+    /// reach a dependent registered on `/Model` (C++ `ForEachDependencyOnSite`,
+    /// USD mode). The selection path itself is still visited.
     #[test]
     fn variant_stops_ancestors() {
         let g = graph(1);
@@ -810,13 +1024,15 @@ mod tests {
         let sel = p("/Sel");
         let model = p("/Model");
         let variant = p("/Model{lod=high}");
-        deps.add(
+        add(
+            &mut deps,
             &plain,
             &make_index(&g, &plain, vec![(ArcType::Reference, l0, model.clone())]),
             &g,
             ExprVarDeps::default(),
         );
-        deps.add(
+        add(
+            &mut deps,
             &sel,
             &make_index(&g, &sel, vec![(ArcType::Reference, l0, variant.clone())]),
             &g,
@@ -849,15 +1065,16 @@ mod tests {
         let l0 = g.all_ids()[0];
         let mut deps = Dependencies::default();
         let model = p("/Model");
-        deps.add(
+        add(
+            &mut deps,
             &model,
             &make_index(&g, &model, vec![(ArcType::Root, l0, model.clone())]),
             &g,
             ExprVarDeps::default(),
         );
-        assert!(deps.has_path_ancestor(&p("/Model/Child")));
+        assert!(has_path_ancestor(&deps, &p("/Model/Child")));
         assert!(
-            !deps.has_path_ancestor(&p("/Model{lod=high}Child")),
+            !has_path_ancestor(&deps, &p("/Model{lod=high}Child")),
             "the selection ends the chain before /Model's self-registration"
         );
     }
@@ -871,13 +1088,15 @@ mod tests {
         let b = p("/B");
         let xy = p("/X/Y");
         let xy_child = p("/X/Y/Child");
-        deps.add(
+        add(
+            &mut deps,
             &a,
             &make_index(&g, &a, vec![(ArcType::Reference, l0, xy.clone())]),
             &g,
             ExprVarDeps::default(),
         );
-        deps.add(
+        add(
+            &mut deps,
             &b,
             &make_index(&g, &b, vec![(ArcType::Reference, l0, xy_child.clone())]),
             &g,
@@ -896,7 +1115,8 @@ mod tests {
         let mut deps = Dependencies::default();
         let here = p("/A");
         let there = p("/X");
-        deps.add(
+        add(
+            &mut deps,
             &here,
             &make_index(&g, &here, vec![(ArcType::Reference, l0, there.clone())]),
             &g,
@@ -905,7 +1125,35 @@ mod tests {
         assert!(!dependents(&deps, &g, l0, &there).is_empty());
         deps.remove(&here);
         assert!(dependents(&deps, &g, l0, &there).is_empty());
-        assert!(!deps.has_path_ancestor(&here), "the self-registration goes too");
+        assert!(!has_path_ancestor(&deps, &here), "the self-registration goes too");
+    }
+
+    /// A prim whose index registers no site but reads a `defaultPrim` is
+    /// retracted whole when it registers again and when it is removed.
+    #[test]
+    fn siteless_replace_remove() {
+        let g = graph(2);
+        let (l0, l1) = (g.all_ids()[0], g.all_ids()[1]);
+        let mut deps = Dependencies::default();
+        let foo = p("/Foo");
+        let mut index = make_index(&g, &foo, vec![(ArcType::Root, l0, foo.clone())]);
+        index.record_default_prim(l1);
+        add(&mut deps, &foo, &index, &g, ExprVarDeps::default());
+        assert_eq!(deps.by_prim.get(&foo), Some(&Vec::new()), "an empty site list is filed");
+        assert_eq!(deps.prims_using_default_prim(l1), vec![foo.clone()]);
+
+        let plain = make_index(&g, &foo, vec![(ArcType::Root, l0, foo.clone())]);
+        add(&mut deps, &foo, &plain, &g, ExprVarDeps::default());
+        assert!(
+            deps.prims_using_default_prim(l1).is_empty(),
+            "the replacement retracts it"
+        );
+        assert!(has_path_ancestor(&deps, &foo));
+
+        deps.remove(&foo);
+        assert!(!has_path_ancestor(&deps, &foo), "the self-registration goes");
+        assert!(deps.by_prim.is_empty() && deps.root_users.is_empty());
+        assert!(deps.by_default_prim.is_empty() && deps.by_prim_default_prim.is_empty());
     }
 
     #[test]
@@ -917,7 +1165,8 @@ mod tests {
         let inside = [p("/A/B"), p("/A/C")];
         let outside = p("/AB");
         for prim in inside.iter().chain([&outside]) {
-            deps.add(
+            add(
+                &mut deps,
                 prim,
                 &make_index(&g, prim, vec![(ArcType::Reference, l0, shared.clone())]),
                 &g,
@@ -926,8 +1175,110 @@ mod tests {
         }
         deps.remove_all(&inside);
         assert_eq!(dependents(&deps, &g, l0, &shared), vec![outside.clone()]);
-        assert!(!deps.has_path_ancestor(&inside[0]), "the self-registration goes too");
+        assert!(!has_path_ancestor(&deps, &inside[0]), "the self-registration goes too");
         deps.remove_all(&[outside]);
         assert!(dependents(&deps, &g, l0, &shared).is_empty());
+    }
+
+    /// Every entry of `deps`, one line each in sorted order, a site's
+    /// dependents in their filed order and each keyed map's entry counts
+    /// included, so two tables compare equal exactly when they hold the same.
+    fn entries(deps: &Dependencies) -> Vec<String> {
+        fn sets<K: Debug, V: IntoIterator<Item: Debug>>(
+            out: &mut Vec<String>,
+            name: &str,
+            map: impl IntoIterator<Item = (K, V)>,
+        ) {
+            for (key, set) in map {
+                out.push(format!("{name} {key:?}"));
+                out.extend(set.into_iter().map(|item| format!("{name} {key:?} {item:?}")));
+            }
+        }
+        let mut out = Vec::new();
+        for (stack, table) in &deps.per_stack {
+            out.extend(
+                table
+                    .iter()
+                    .map(|(site, dependents)| format!("site {stack:?} {site:?} {dependents:?}")),
+            );
+        }
+        out.extend(
+            deps.by_prim
+                .iter()
+                .map(|(prim, sites)| format!("by_prim {prim:?} {sites:?}")),
+        );
+        out.extend(deps.root_users.iter().map(|prim| format!("root_users {prim:?}")));
+        sets(&mut out, "by_muted_canonical", &deps.by_muted_canonical);
+        sets(&mut out, "by_prim_muted", &deps.by_prim_muted);
+        sets(&mut out, "by_default_prim", &deps.by_default_prim);
+        sets(&mut out, "by_prim_default_prim", &deps.by_prim_default_prim);
+        sets(&mut out, "by_stack", &deps.by_stack);
+        sets(&mut out, "by_prim_stacks", &deps.by_prim_stacks);
+        for (stack, prims) in &deps.by_stack_vars {
+            out.push(format!("by_stack_vars {stack:?}"));
+            sets(&mut out, &format!("by_stack_vars {stack:?}"), prims);
+        }
+        out.sort();
+        out
+    }
+
+    /// A batch files exactly what registering its prims one by one files:
+    /// prims registered again among new ones, sharing a site of a non-root
+    /// stack, a muted target, a `defaultPrim` layer and variable names.
+    #[test]
+    fn batch_matches_serial() {
+        let g = graph(3);
+        let ids = g.all_ids();
+        let stack = |layer| match g.external_stack_id(layer, LayerStackId::ROOT) {
+            ExternalStack::Ready(id) => id,
+            ExternalStack::Demand => panic!("no minted stack for test layer {layer:?}"),
+        };
+        let (s1, s2) = (stack(ids[1]), stack(ids[2]));
+        let registration = |sites: &[(LayerStackId, &str)], muted: &[&str], defaults: &[LayerId], var: &str| {
+            let stacks: HashSet<_> = sites
+                .iter()
+                .map(|(stack, _)| *stack)
+                .chain([LayerStackId::ROOT])
+                .collect();
+            Registration {
+                sites: sites.iter().map(|(stack, site)| (*stack, p(site))).collect(),
+                root_user: true,
+                stacks,
+                vars: vec![(LayerStackId::ROOT, HashSet::from([var.to_string()]))],
+                muted: muted.iter().map(|canonical| canonical.to_string()).collect(),
+                defaults: defaults.iter().copied().collect(),
+            }
+        };
+        let first = || {
+            vec![
+                (
+                    p("/A"),
+                    registration(&[(s1, "/X"), (s2, "/Y")], &["m.usda"], &[ids[1]], "a"),
+                ),
+                (p("/B"), registration(&[(s1, "/X"), (s1, "/X/Z")], &[], &[ids[2]], "b")),
+                (p("/C"), registration(&[(s1, "/X")], &["m.usda"], &[], "c")),
+            ]
+        };
+        let second = || {
+            vec![
+                (p("/B"), registration(&[(s2, "/Y")], &["m.usda"], &[ids[1]], "a")),
+                (p("/D"), registration(&[(s1, "/X"), (s2, "/Y/W")], &[], &[ids[2]], "d")),
+                (p("/A"), registration(&[(s1, "/X/Z")], &[], &[], "b")),
+            ]
+        };
+        let mut serial = Dependencies::default();
+        let mut batched = Dependencies::default();
+        for (one_by_one, batch) in [(first(), first()), (second(), second())] {
+            for (prim, registration) in one_by_one {
+                serial.add(&prim, registration);
+            }
+            batched.file_batch(batch);
+            assert_eq!(entries(&batched), entries(&serial));
+        }
+        assert_eq!(
+            batched.per_stack[&s1].get(&p("/X")),
+            Some(&vec![p("/C"), p("/D")]),
+            "a site's dependents keep their filed order"
+        );
     }
 }

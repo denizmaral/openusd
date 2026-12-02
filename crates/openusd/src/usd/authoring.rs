@@ -274,13 +274,13 @@ impl<'a> PrimEdit<'a> {
     /// must be one the stage holds once the batch's queued prims are written,
     /// and properties queued under it afterwards plan against the type. An
     /// empty name erases the edit target's `typeName`.
-    pub fn set_type_name(&self, name: impl Into<String>) -> Result<&Self, StageAuthoringError> {
+    pub fn set_type_name(&self, name: impl Into<String>) -> Result<(), StageAuthoringError> {
         let type_name = tf::Token::from(name.into());
         self.batch.admit(Operation::Prim {
             path: self.prim.path().clone(),
             op: PrimOp::SetType { type_name },
         })?;
-        Ok(self)
+        Ok(())
     }
 
     /// An attribute on the prim, queued rather than committed:
@@ -862,7 +862,7 @@ fn write_spec(
     let graph = stage.layer_view()?;
     // Leaf first: a spec the layer or the overlay already holds has every
     // spec above it.
-    for (site, kind) in sdf::prim_chain(&spec_path)?.rev() {
+    for (site, kind) in sdf::prim_chain(&spec_path)? {
         if kind == sdf::SpecType::VariantSet {
             continue;
         }
@@ -975,7 +975,7 @@ impl PropertyWrite {
                     return Ok(());
                 };
                 edit_spec(data, path.clone(), Relationship::KIND, Relationship::view, |spec| {
-                    Ok(spec.edit_targets().set(targets)?)
+                    Ok(spec.edit_targets().clear_and_set(targets)?)
                 })
             }
         }
@@ -1071,6 +1071,12 @@ pub(super) fn update_metadata<P: PropertySpecKind>(
 /// The phase order lives here: the read that resolves where the spec comes
 /// from, then the transaction that stamps it and mutates it. A caller supplies
 /// the mutation alone, typed to the spec its kind opens.
+///
+/// When the edit target has no spec, one is stamped first from the
+/// declaration composition finds — the schema's, else the strongest authored
+/// spec's (C++ `UsdStage::_CreatePropertySpecForEditing`) — so a property that
+/// reads back a fallback can also be authored. A property nothing declares is
+/// [`InvalidPath`](sdf::AuthoringError::InvalidPath).
 pub(super) fn author<P: PropertySpecKind>(
     stage: &Stage,
     path: &sdf::Path,
@@ -1266,6 +1272,80 @@ pub(super) fn schema_definition(
     Ok(Some((stage.prim_type_info_composed(prim)?, tf::Token::from(name))))
 }
 
+/// [`schema_definition`] of the property at `path`, `None` unless that
+/// schema declares the property, of either kind (C++
+/// `UsdStage::_GetSchemaProperty`).
+pub(super) fn declaring_schema(
+    stage: &Stage,
+    path: &sdf::Path,
+) -> Result<Option<(Arc<PrimTypeInfo>, tf::Token)>, pcp::QueryError> {
+    let Some((info, name)) = schema_definition(stage, path)? else {
+        return Ok(None);
+    };
+    Ok(info.prim_definition().has_property(&name).then_some((info, name)))
+}
+
+/// The `custom` metadata of the property at `path` (C++
+/// `UsdStage::_GetPropCustomImpl`): `false` where a schema declares the
+/// property, of either kind, and otherwise the weakest spec's, its stored
+/// value or `false` where it stores none ([`pcp::RequiredRule::of`]).
+/// A block the weakest spec stores is answered as stored, as is a value of
+/// another type, which the Sdf schema's `bool` field never holds. `None`
+/// where no spec of the property exists.
+pub(super) fn custom(stage: &Stage, path: &sdf::Path) -> Result<Option<vt::Value>, pcp::QueryError> {
+    if declaring_schema(stage, path)?.is_some() {
+        return Ok(Some(vt::Value::Bool(false)));
+    }
+    let rule = pcp::RequiredRule::of(sdf::FieldKey::Custom, sdf::SpecType::Attribute);
+    stage.required_field(path, sdf::FieldKey::Custom, rule)
+}
+
+/// Whether a layer authors the metadata field `key` on the object at `path`,
+/// a property of `kind` or, for `None`, a prim (C++
+/// `UsdObject::HasAuthoredMetadata`, which asks whether metadata
+/// resolution finds an opinion with fallbacks off).
+///
+/// A property the stage defines as another kind, by its composed spec or
+/// else its declaration, authors nothing. A property's `custom`, and an
+/// attribute's `typeName` and `variability`, answer from the declaration of
+/// a schema that declares the property, as C++ resolves them there before
+/// any layer (`_GetPropCustomImpl`, `_GetAttrTypeImpl`,
+/// `_GetAttrVariabilityImpl`). A field every property spec requires
+/// ([`sdf::property_fallback`]) is authored wherever a spec of the property
+/// exists, stored or not, as `SdfLayer::HasField` answers it.
+pub(super) fn has_authored_metadata(
+    stage: &Stage,
+    path: &sdf::Path,
+    key: &str,
+    kind: Option<sdf::SpecType>,
+) -> Result<bool, pcp::QueryError> {
+    let Some(kind) = kind else {
+        return Ok(stage.field::<vt::Value>(path, key)?.is_some());
+    };
+    let composed = stage.spec_type(path)?;
+    let defining = match composed {
+        Some(composed) => Some(composed),
+        None => schema_definition(stage, path)?.and_then(|(info, name)| {
+            info.prim_definition()
+                .property(&name)
+                .map(|property| property.spec_type())
+        }),
+    };
+    if defining != Some(kind) {
+        return Ok(false);
+    }
+    let declared_first = key == sdf::FieldKey::Custom.as_str()
+        || (kind == sdf::SpecType::Attribute
+            && (key == sdf::FieldKey::Variability.as_str() || key == sdf::FieldKey::TypeName.as_str()));
+    if declared_first && schema_field(stage, path, key)?.is_some() {
+        return Ok(true);
+    }
+    if sdf::property_fallback(key).is_some() {
+        return Ok(composed.is_some());
+    }
+    Ok(stage.field::<vt::Value>(path, key)?.is_some())
+}
+
 /// The field `key` the schema declares for the object at `path`: a prim's
 /// from its prim definition, a property's from the property's declaration
 /// there (C++ `UsdPrimDefinition`, keyed by the property name or by the empty
@@ -1281,7 +1361,10 @@ pub(super) fn schema_field(stage: &Stage, path: &sdf::Path, key: &str) -> Result
 }
 
 /// [`schema_field`] read from `schema`, the schema of the prim `path` names
-/// or hangs off.
+/// or hangs off. A declared property states the fields every property spec
+/// requires, `variability` and `custom`, where it stores neither
+/// ([`sdf::property_fallback`]), as C++ reads a declaration through
+/// `SdfLayer::HasField`.
 pub(super) fn schema_field_in(schema: &PrimTypeInfo, path: &sdf::Path, key: &str) -> Option<vt::Value> {
     let name = path.split_property().map_or("", |(_, name)| name);
     let definition = schema.prim_definition();
@@ -1289,7 +1372,7 @@ pub(super) fn schema_field_in(schema: &PrimTypeInfo, path: &sdf::Path, key: &str
         "" => definition.metadata(key).cloned(),
         name => definition
             .property(&tf::Token::from(name))
-            .and_then(|property| property.field(key).cloned()),
+            .and_then(|property| property.field(key).cloned().or_else(|| sdf::property_fallback(key))),
     }
 }
 
@@ -1311,6 +1394,10 @@ where
             }
             vt::Value::Dictionary(dict)
         }
+        // A typed read of a block the answering opinion holds, which only
+        // `variability` composes to, has no value (C++ `GetMetadata` into a
+        // typed value fails there).
+        Some(vt::Value::ValueBlock) => return Ok(T::try_from(vt::Value::ValueBlock).ok()),
         Some(authored) => authored,
         // A declaration may hold another type than the caller asks for; that
         // is "not declared", not an error.
@@ -1367,16 +1454,16 @@ pub(super) fn edit_existing_spec<'a, S>(
 /// through [`sdf::Layer::edit`].
 // TODO: the reserved fields belong in a per-spec-type field definition, the
 // counterpart of C++ `SdfSchema::SpecDefinition`, which would also own the
-// required-field knowledge `usda::parser::KNOWN_PROPS` keeps. Until then a
+// required-field knowledge `sdf::usda::parser::KNOWN_PROPS` keeps. Until then a
 // prim's `typeName`, `active`, `hidden`, `kind` and `instanceable` have
 // dedicated setters but stay reachable here, since gating them needs the
-// matching clear operations first; `spline` joins the attribute list once
-// splines are authored.
+// matching clear operations first.
 pub(super) fn check_reserved(kind: sdf::SpecType, key: &'static str) -> Result<(), StageAuthoringError> {
     let reserved: &[sdf::FieldKey] = match kind {
         sdf::SpecType::Attribute => &[
             sdf::FieldKey::Default,
             sdf::FieldKey::TimeSamples,
+            sdf::FieldKey::Spline,
             sdf::FieldKey::TypeName,
             sdf::FieldKey::ConnectionPaths,
             sdf::FieldKey::Variability,
@@ -1525,7 +1612,7 @@ pub(super) fn missing_spec(path: &sdf::Path, kind: sdf::SpecType) -> StageAuthor
 #[cfg(test)]
 mod tests {
     use crate::usd::stage::tests::{authored, scene, stage};
-    use crate::usd::{EditTarget, Stage, StageAuthoringError, TimeCode, UndoStage};
+    use crate::usd::{EditTarget, Property, Stage, StageAuthoringError, TimeCode, UndoStage};
     use crate::vt;
     use crate::{Result, sdf, tf};
 

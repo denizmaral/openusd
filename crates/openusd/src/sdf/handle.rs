@@ -336,7 +336,6 @@ view_reads! { RelationshipHandle:
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
     use std::collections::HashSet;
     use std::fs;
 
@@ -411,7 +410,7 @@ mod tests {
             })
             .expect("the edit lands");
         assert!(registry.adopt(sdf::Layer::new_anonymous("other.usda")).is_ok());
-        let loaded = registry.find_or_open(&file.to_string_lossy())?.expect("resolves");
+        let loaded = registry.find_or_open(file.to_string_lossy(), None)?.expect("resolves");
         assert!(loaded.prim("/Loaded")?.is_some());
         assert_eq!(prim.kind()?.as_deref(), Some("component"));
         assert_eq!(double(attr.default()?), Some(1.0));
@@ -437,7 +436,7 @@ def \"P\"
         };
         fs::write(&path, text(1.0))?;
         let registry = sdf::LayerRegistry::default();
-        let handle = registry.find_or_open(&path.to_string_lossy())?.expect("resolves");
+        let handle = registry.find_or_open(path.to_string_lossy(), None)?.expect("resolves");
         let attr = handle.attribute("/P.x")?.expect("authored");
         let guard = handle.borrow();
         assert_eq!(handle.resolved_path(), guard.resolved_path(), "read without a borrow");
@@ -565,58 +564,6 @@ def \"P\"
         Ok(())
     }
 
-    /// A backend whose field `broken` fails to decode.
-    struct Broken(Data);
-
-    impl AbstractData for Broken {
-        fn has_spec(&self, path: &Path) -> bool {
-            self.0.has_spec(path)
-        }
-
-        fn has_field(&self, path: &Path, field: &str) -> bool {
-            field == "broken" || self.0.has_field(path, field)
-        }
-
-        fn spec_type(&self, path: &Path) -> Option<SpecType> {
-            self.0.spec_type(path)
-        }
-
-        fn try_field(&self, path: &Path, field: &str) -> Result<Option<Cow<'_, vt::Value>>, DataError> {
-            if field == "broken" {
-                return Err(DataError::Decode {
-                    path: path.clone(),
-                    field: field.to_owned(),
-                    source: "undecodable".into(),
-                });
-            }
-            self.0.try_field(path, field)
-        }
-
-        fn list_fields(&self, path: &Path) -> Option<Vec<String>> {
-            self.0.list_fields(path)
-        }
-
-        fn spec_paths(&self) -> Vec<Path> {
-            self.0.spec_paths()
-        }
-
-        fn create_spec(&mut self, path: Path, ty: SpecType) {
-            self.0.create_spec(path, ty);
-        }
-
-        fn erase_spec(&mut self, path: &Path) {
-            self.0.erase_spec(path);
-        }
-
-        fn set_field(&mut self, path: &Path, field: &str, value: vt::Value) {
-            self.0.set_field(path, field, value);
-        }
-
-        fn erase_field(&mut self, path: &Path, field: &str) {
-            self.0.erase_field(path, field);
-        }
-    }
-
     /// `field` reports a decode failure and `Busy` as one flat
     /// `LayerError`.
     #[test]
@@ -626,7 +573,10 @@ def \"P\"
         data.set_field(&sdf::path("/P")?, "kind", vt::Value::Token(tf::Token::from("group")));
         let registry = sdf::LayerRegistry::default();
         let handle = registry
-            .adopt(Layer::new("broken.usda", Box::new(Broken(data))))
+            .adopt(Layer::new(
+                "broken.usda",
+                Box::new(crate::sdf::layer::tests::Broken { data, field: "broken" }),
+            ))
             .unwrap();
         let prim = handle.prim("/P")?.expect("present");
 
@@ -771,9 +721,10 @@ def \"P\"
         let (live, borrowed) = (dir.path().join("live.usda"), dir.path().join("borrowed.usda"));
         handle.export(live.to_string_lossy())?;
         guard.export(borrowed.to_string_lossy())?;
-        assert_eq!(fs::read_to_string(live)?, fs::read_to_string(borrowed)?);
-        let missing = dir.path().join("missing").join("out.usda");
-        let failed = crate::Error::from(handle.export(missing.to_string_lossy()).unwrap_err());
+        assert_eq!(fs::read_to_string(&live)?, fs::read_to_string(borrowed)?);
+        // A directory the destination lies in is a file.
+        let blocked = live.join("out.usda");
+        let failed = crate::Error::from(handle.export(blocked.to_string_lossy()).unwrap_err());
         assert!(matches!(failed, crate::Error::Export(_)), "{failed:?}");
         Ok(())
     }

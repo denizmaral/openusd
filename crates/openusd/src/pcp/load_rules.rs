@@ -127,15 +127,16 @@ impl LoadRules {
         self.set_subtree_rule(path, Rule::None);
     }
 
-    /// The shared body of [`load_with_descendants`](Self::load_with_descendants)/
+    /// The shared body of
+    /// [`load_with_descendants`](Self::load_with_descendants)/
     /// [`load_without_descendants`](Self::load_without_descendants)/
     /// [`unload`](Self::unload): skip entirely when `path` already resolves to
     /// `rule` and has no entries in its own subtree to clear, so a redundant
     /// call leaves the table untouched — this is what lets
-    /// `IndexCache::set_load_rules` detect a no-op edit for free by diffing
-    /// the raw table before and after. Otherwise clears `path`'s subtree
-    /// range and inserts one entry; descendant rules are always fully
-    /// overwritten, never merged, matching C++.
+    /// `IndexCache::set_load_rules` detect a no-op edit for free by diffing the
+    /// raw table before and after. Otherwise clears `path`'s subtree range and
+    /// inserts one entry; descendant rules are always fully overwritten, never
+    /// merged, matching C++.
     fn set_subtree_rule(&mut self, path: Path, rule: Rule) {
         if self.effective_rule(&path) == rule && !self.has_subtree_entries(&path) {
             return;
@@ -475,12 +476,24 @@ impl IndexCache {
     /// flip — an ancestor already at [`Rule::All`] is provably unaffected by
     /// anything below it, since that conclusion never consults descendants.
     /// Of the ones whose inclusion flipped, one that composes a payload
-    /// ([`PrimIndex::has_payloads`](super::PrimIndex::has_payloads)), or has
-    /// no index cached to tell, is dropped as a subtree; the rest are
-    /// reported as prims. One whose inclusion holds composes as it did.
-    pub(crate) fn set_load_rules(&mut self, rules: LoadRules) -> RuleVictims {
+    /// ([`PrimIndex::reads_load_rule`](super::PrimIndex::reads_load_rule)),
+    /// or has no index cached to tell, is dropped as a subtree; the rest
+    /// are reported as [`ruled`](RuleVictims::ruled). One whose inclusion
+    /// holds composes as it did.
+    ///
+    /// The paths `requested` names join the touched ones, each resynced as a
+    /// subtree whether or not its own entry changed, unless the change is a
+    /// no-op its [`unconditional`](Requested::unconditional) flag does not
+    /// override.
+    pub(crate) fn set_load_rules(&mut self, rules: LoadRules, requested: Requested) -> RuleVictims {
         let before = mem::replace(&mut self.load_rules, canonical(rules));
-        let touched = diff_entries(&before, &self.load_rules);
+        let mut touched = diff_entries(&before, &self.load_rules);
+        if touched.is_empty() && !requested.unconditional {
+            return RuleVictims::default();
+        }
+        touched.extend(requested.paths);
+        touched.sort();
+        touched.dedup();
         if touched.is_empty() {
             return RuleVictims::default();
         }
@@ -490,32 +503,39 @@ impl IndexCache {
         self.invalidate_population();
         // An ancestor composes as it did unless its inclusion flipped and a
         // payload it composes reads it (C++ recomposes only the prims whose
-        // payload inclusion changes). The population memo was cleared above,
-        // and an instance among the ancestors keys its prototype on the rules
-        // below it, which the touched paths retire.
-        let (dropped, prims): (Vec<Path>, Vec<Path>) = rule_ancestors(&before, &self.load_rules, &touched)
+        // payload inclusion changes). The population memo was cleared above.
+        // An instance among the ancestors keys its prototype on the rules
+        // below it, and joins the resynced subtrees below.
+        let (dropped, ruled): (Vec<Path>, Vec<Path>) = rule_ancestors(&before, &self.load_rules, &touched)
             .into_iter()
             .filter_map(|(ancestor, flipped)| flipped.then_some(ancestor))
             .partition(|ancestor| self.reads_rule(ancestor));
         let mut subtrees = touched;
         subtrees.extend(dropped);
+        // A load rule is part of the key of each instance at or above it, so
+        // the instance composes under another prototype (C++
+        // `UsdStage::LoadAndUnload` resyncs the most ancestral instance above
+        // each path it names).
+        let instances = self.instances_at_or_above(&subtrees);
+        subtrees.extend(instances);
         // An instance whose prototype retired composes under another, so it
-        // is a subtree resync even beneath an ancestor recomposed in place.
-        let retired = self.drop_retiring(&subtrees);
+        // is a subtree resync even beneath an ancestor whose load rule alone
+        // changed. A swap of temporary rules marks what it retires quiet,
+        // so the work restoring the population takes it back unreported.
+        let retired = self.drop_retiring(&subtrees, self.private.is_some());
         subtrees.extend(retired);
-        RuleVictims { subtrees, prims }
+        RuleVictims { subtrees, ruled }
     }
 
     /// Whether `path`'s composition may read its own load rule: its cached
-    /// index has a payload
-    /// ([`PrimIndex::has_payloads`](super::PrimIndex::has_payloads)), or it
-    /// has none
-    /// cached to tell.
+    /// index does
+    /// ([`PrimIndex::reads_load_rule`](super::PrimIndex::reads_load_rule)),
+    /// or it has none cached to tell.
     fn reads_rule(&self, path: &Path) -> bool {
         self.store()
             .entries()
             .get(path)
-            .is_none_or(|entry| entry.index.has_payloads())
+            .is_none_or(|entry| entry.index.reads_load_rule())
     }
 
     /// The ancestors whose inclusion installing `rules` would flip
@@ -546,8 +566,22 @@ pub(crate) struct RuleVictims {
     /// whose composition changed.
     pub(crate) subtrees: Vec<Path>,
     /// The ancestors whose inclusion flipped with no payload to read it:
-    /// they compose as they did, and only their loaded state changed.
-    pub(crate) prims: Vec<Path>,
+    /// they compose as they did, and only the rules' answer for them
+    /// changed.
+    pub(crate) ruled: Vec<Path>,
+}
+
+/// The paths a load or unload request names (C++ `UsdStage::LoadAndUnload`'s
+/// load and unload sets), which [`IndexCache::set_load_rules`] resyncs beside
+/// the entries its table diff touches. C++ resyncs each requested path, an
+/// already loaded one among them, once the request is not a no-op.
+#[derive(Debug, Default)]
+pub(crate) struct Requested {
+    /// The paths asked to load or unload, in real namespace.
+    pub(crate) paths: Vec<Path>,
+    /// Whether the paths resync even when the table resolves as it did: C++
+    /// checks for a no-op only when the load or the unload set is empty.
+    pub(crate) unconditional: bool,
 }
 
 #[cfg(test)]
@@ -890,9 +924,9 @@ mod tests {
         rules.unload(p("/A"));
         let victims = RuleVictims {
             subtrees: vec![p("/A")],
-            prims: Vec::new(),
+            ruled: Vec::new(),
         };
-        assert_eq!(cache.set_load_rules(rules), victims);
+        assert_eq!(cache.set_load_rules(rules, Requested::default()), victims);
     }
 
     #[test]
@@ -904,7 +938,10 @@ mod tests {
             Diagnostics::default(),
         );
         let rules = cache.load_rules().clone();
-        assert_eq!(cache.set_load_rules(rules), RuleVictims::default());
+        assert_eq!(
+            cache.set_load_rules(rules, Requested::default()),
+            RuleVictims::default()
+        );
     }
 
     /// A caller-supplied table that is textually different but semantically
@@ -922,7 +959,10 @@ mod tests {
         );
         let mut explicit_all = LoadRules::all();
         explicit_all.add_rule(p("/"), Rule::All);
-        assert_eq!(cache.set_load_rules(explicit_all), RuleVictims::default());
+        assert_eq!(
+            cache.set_load_rules(explicit_all, Requested::default()),
+            RuleVictims::default()
+        );
         assert!(cache.load_rules().is_empty(), "the stored table stays canonical");
     }
 
@@ -936,15 +976,15 @@ mod tests {
         );
         let mut rules = cache.load_rules().clone();
         rules.load_with_descendants(p("/World"));
-        cache.set_load_rules(rules.clone());
+        cache.set_load_rules(rules.clone(), Requested::default());
         rules.unload(p("/World/Deep/Nested"));
-        let victims = cache.set_load_rules(rules);
+        let victims = cache.set_load_rules(rules, Requested::default());
         assert_eq!(
             victims.subtrees,
             vec![p("/World/Deep/Nested")],
             "an ancestor already at All is unaffected by a change below it"
         );
-        assert!(victims.prims.is_empty());
+        assert!(victims.ruled.is_empty());
     }
 
     /// A self-authored `Only` ancestor (reached via `effective_rule`'s step 3,
@@ -962,16 +1002,16 @@ mod tests {
         );
         let mut rules = cache.load_rules().clone();
         rules.load_without_descendants(p("/World"));
-        cache.set_load_rules(rules.clone());
+        cache.set_load_rules(rules.clone(), Requested::default());
         rules.load_with_descendants(p("/World/A/Deep"));
-        let victims = cache.set_load_rules(rules);
+        let victims = cache.set_load_rules(rules, Requested::default());
         assert_eq!(
             victims.subtrees,
             vec![p("/World/A/Deep"), p("/World/A")],
             "/World's own self-authored Only is unaffected by a change under an unrelated child, and /World/A, \
              with no index cached to tell whether a payload reads it, comes to be loaded"
         );
-        assert!(victims.prims.is_empty());
+        assert!(victims.ruled.is_empty());
     }
 
     /// Loading a second child under an ancestor already loaded through the
@@ -987,7 +1027,7 @@ mod tests {
         );
         let mut rules = cache.load_rules().clone();
         rules.load_with_descendants(p("/World/A"));
-        let first = cache.set_load_rules(rules.clone());
+        let first = cache.set_load_rules(rules.clone(), Requested::default());
         assert_eq!(
             first.subtrees,
             vec![p("/World/A"), p("/World")],
@@ -995,8 +1035,8 @@ mod tests {
         );
 
         rules.load_with_descendants(p("/World/B"));
-        let second = cache.set_load_rules(rules);
+        let second = cache.set_load_rules(rules, Requested::default());
         assert_eq!(second.subtrees, vec![p("/World/B")]);
-        assert!(second.prims.is_empty(), "already loaded");
+        assert!(second.ruled.is_empty(), "already loaded");
     }
 }

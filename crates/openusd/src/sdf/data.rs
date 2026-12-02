@@ -5,7 +5,8 @@
 
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
-use crate::sdf::{Path, PathMap, SpecData, SpecType};
+use crate::sdf::{self, FieldKey, Path, PathMap, SpecData, SpecType, TimeSampleMap};
+use crate::tf;
 use crate::vt::{self, Value};
 
 /// The scene-description storage interface, mirroring C++ `SdfAbstractData`.
@@ -19,7 +20,7 @@ use crate::vt::{self, Value};
 /// ([`PrimSpec`](crate::sdf::PrimSpec) and friends) are a higher-tier
 /// convenience layered on top of this interface, paralleling how `SdfPrimSpec`
 /// sits above `SdfAbstractData`.
-pub trait AbstractData {
+pub trait AbstractData: Send + Sync {
     /// Returns `true` if this data has a spec for the given path.
     fn has_spec(&self, path: &Path) -> bool;
 
@@ -40,6 +41,79 @@ pub trait AbstractData {
     /// Errors propagate I/O or decoding failures; a missing spec or field is
     /// signalled by `Ok(None)`.
     fn try_field(&self, path: &Path, field: &str) -> Result<Option<Cow<'_, Value>>, DataError>;
+
+    /// Returns the times of the samples in the `timeSamples` field at `path`,
+    /// ordered, or none if the field holds no samples.
+    ///
+    /// The default reads the whole field; a format that decodes the sample
+    /// times on their own overrides it. C++
+    /// `SdfAbstractData::ListTimeSamplesForPath`.
+    fn sample_times(&self, path: &Path) -> Result<Vec<f64>, DataError> {
+        field_times(self, path)
+    }
+
+    /// Returns the times of the two samples in the `timeSamples` field at
+    /// `path` that bracket `time`, or `None` if the field holds no samples.
+    ///
+    /// The pair is the one [`sdf::bracketing_time_samples`] finds among
+    /// [`sample_times`](Self::sample_times). C++
+    /// `SdfAbstractData::GetBracketingTimeSamplesForPath`.
+    fn bracketing_time_samples(&self, path: &Path, time: f64) -> Result<Option<(f64, f64)>, DataError> {
+        Ok(sdf::bracketing_time_samples(&self.sample_times(path)?, time))
+    }
+
+    /// Returns the sample authored at exactly `time` in the `timeSamples`
+    /// field at `path`, or `None` if there is none.
+    ///
+    /// The default reads the whole field; a format that decodes samples one
+    /// by one overrides it. C++ `SdfAbstractData::QueryTimeSample`.
+    fn query_time_sample(&self, path: &Path, time: f64) -> Result<Option<Cow<'_, Value>>, DataError> {
+        field_sample(self, path, time)
+    }
+
+    /// Returns the kind of the sample authored at exactly `time` in the
+    /// `timeSamples` field at `path`, or `None` if there is none.
+    ///
+    /// The default decodes the sample. A format that stores each sample's
+    /// type answers from it. C++ `SdfAbstractData::QueryTimeSampleTypeid`.
+    fn time_sample_kind(&self, path: &Path, time: f64) -> Result<Option<vt::ValueKind>, DataError> {
+        Ok(self
+            .query_time_sample(path, time)?
+            .map(|value| vt::ValueKind::from(value.as_ref())))
+    }
+
+    /// Returns the kind of each sample in the `timeSamples` field at `path`,
+    /// in the order of [`sample_times`](Self::sample_times), or none if the
+    /// field holds no samples: one read of the field however many samples it
+    /// holds.
+    ///
+    /// The default reads the whole field once. A format that stores each
+    /// sample's type answers from those, decoding no value. C++ has no query
+    /// for every kind at once; it asks `QueryTimeSampleTypeid` of one sample.
+    fn sample_kinds(&self, path: &Path) -> Result<Vec<vt::ValueKind>, DataError> {
+        field_kinds(self, path)
+    }
+
+    /// Returns the number of samples in the `timeSamples` field at `path`,
+    /// zero if the field holds no samples.
+    ///
+    /// Counts [`sample_times`](Self::sample_times). C++
+    /// `SdfAbstractData::GetNumTimeSamplesForPath`.
+    fn num_time_samples(&self, path: &Path) -> Result<usize, DataError> {
+        Ok(self.sample_times(path)?.len())
+    }
+
+    /// Returns the `timeSamples` field at `path` as a read at `time` needs
+    /// it: a map holding at least the samples that bracket `time`, or
+    /// whatever else the field holds. `None` if the field is not authored.
+    ///
+    /// Interpolating the result at `time` gives what interpolating the whole
+    /// field does. The default returns the whole field, which costs nothing
+    /// where the data lends it; a format that decodes samples one by one
+    /// overrides it to decode only the bracketing pair.
+    fn bracketing_samples(&self, path: &Path, _time: f64) -> Result<Option<Cow<'_, Value>>, DataError> {
+        self.try_field(path, FieldKey::TimeSamples.as_str())
+    }
 
     /// Returns the value for a field, erroring if not authored.
     ///
@@ -106,6 +180,24 @@ pub trait AbstractData {
     // TODO: lift list-op merge onto this trait so the in-memory and crate
     // backends agree and the typed-view mutators stop re-implementing the fold.
     fn set_field(&mut self, path: &Path, field: &str, value: Value);
+
+    /// Appends `name` to the token list `field` on the spec at `path`, as a
+    /// [`set_field`](Self::set_field) of the longer list would (C++
+    /// `SdfLayer::_PrimPushChild`). A field that is absent, or holds anything
+    /// but a token list, becomes the list of `name` alone. The spec must
+    /// already exist.
+    ///
+    /// The default reads the list, appends and writes it back. A backend that
+    /// holds the list appends to it in place.
+    fn push_child(&mut self, path: &Path, field: &str, name: tf::Token) -> Result<(), DataError> {
+        let mut names = match self.try_field(path, field)?.map(Cow::into_owned) {
+            Some(Value::TokenVec(names)) => names,
+            _ => Vec::new(),
+        };
+        names.push(name);
+        self.set_field(path, field, Value::TokenVec(names));
+        Ok(())
+    }
 
     /// Removes `field` from the spec at `path`. Mirrors C++
     /// `SdfAbstractData::EraseField`. No-op if the spec or field is absent.
@@ -243,6 +335,21 @@ impl Data {
     }
 }
 
+/// Data holding more specs than this is freed off the thread that drops it.
+/// Below it, the transactions' copies and the small layers authoring makes
+/// free faster in place than handed to another thread.
+const ASYNC_DROP_SPECS: usize = 1024;
+
+/// Many specs are freed off the thread that drops the data (C++
+/// `SdfData::~SdfData`), past a thousand or so.
+impl Drop for Data {
+    fn drop(&mut self) {
+        if self.specs.len() > ASYNC_DROP_SPECS {
+            tf::drop_async(&mut self.specs);
+        }
+    }
+}
+
 impl AbstractData for Data {
     fn has_spec(&self, path: &Path) -> bool {
         self.specs.contains_key(path)
@@ -293,6 +400,14 @@ impl AbstractData for Data {
         }
     }
 
+    fn push_child(&mut self, path: &Path, field: &str, name: tf::Token) -> Result<(), DataError> {
+        match self.specs.get_mut(path) {
+            Some(spec) => push_token(spec, field, name),
+            None => debug_assert!(false, "push_child on absent spec at {path}"),
+        }
+        Ok(())
+    }
+
     fn erase_field(&mut self, path: &Path, field: &str) {
         if let Some(spec) = self.specs.get_mut(path) {
             spec.remove(field);
@@ -315,6 +430,30 @@ impl<T: AbstractData + ?Sized> AbstractData for Box<T> {
 
     fn try_field(&self, path: &Path, field: &str) -> Result<Option<Cow<'_, Value>>, DataError> {
         (**self).try_field(path, field)
+    }
+
+    fn sample_times(&self, path: &Path) -> Result<Vec<f64>, DataError> {
+        (**self).sample_times(path)
+    }
+
+    fn bracketing_time_samples(&self, path: &Path, time: f64) -> Result<Option<(f64, f64)>, DataError> {
+        (**self).bracketing_time_samples(path, time)
+    }
+
+    fn query_time_sample(&self, path: &Path, time: f64) -> Result<Option<Cow<'_, Value>>, DataError> {
+        (**self).query_time_sample(path, time)
+    }
+
+    fn time_sample_kind(&self, path: &Path, time: f64) -> Result<Option<vt::ValueKind>, DataError> {
+        (**self).time_sample_kind(path, time)
+    }
+
+    fn sample_kinds(&self, path: &Path) -> Result<Vec<vt::ValueKind>, DataError> {
+        (**self).sample_kinds(path)
+    }
+
+    fn bracketing_samples(&self, path: &Path, time: f64) -> Result<Option<Cow<'_, Value>>, DataError> {
+        (**self).bracketing_samples(path, time)
     }
 
     fn field_kind(&self, path: &Path, field: &str) -> Result<Option<vt::ValueKind>, DataError> {
@@ -345,6 +484,10 @@ impl<T: AbstractData + ?Sized> AbstractData for Box<T> {
         (**self).set_field(path, field, value);
     }
 
+    fn push_child(&mut self, path: &Path, field: &str, name: tf::Token) -> Result<(), DataError> {
+        (**self).push_child(path, field, name)
+    }
+
     fn erase_field(&mut self, path: &Path, field: &str) {
         (**self).erase_field(path, field);
     }
@@ -372,6 +515,30 @@ impl<T: AbstractData + Clone> AbstractData for Arc<T> {
 
     fn try_field(&self, path: &Path, field: &str) -> Result<Option<Cow<'_, Value>>, DataError> {
         (**self).try_field(path, field)
+    }
+
+    fn sample_times(&self, path: &Path) -> Result<Vec<f64>, DataError> {
+        (**self).sample_times(path)
+    }
+
+    fn bracketing_time_samples(&self, path: &Path, time: f64) -> Result<Option<(f64, f64)>, DataError> {
+        (**self).bracketing_time_samples(path, time)
+    }
+
+    fn query_time_sample(&self, path: &Path, time: f64) -> Result<Option<Cow<'_, Value>>, DataError> {
+        (**self).query_time_sample(path, time)
+    }
+
+    fn time_sample_kind(&self, path: &Path, time: f64) -> Result<Option<vt::ValueKind>, DataError> {
+        (**self).time_sample_kind(path, time)
+    }
+
+    fn sample_kinds(&self, path: &Path) -> Result<Vec<vt::ValueKind>, DataError> {
+        (**self).sample_kinds(path)
+    }
+
+    fn bracketing_samples(&self, path: &Path, time: f64) -> Result<Option<Cow<'_, Value>>, DataError> {
+        (**self).bracketing_samples(path, time)
     }
 
     fn field_kind(&self, path: &Path, field: &str) -> Result<Option<vt::ValueKind>, DataError> {
@@ -404,6 +571,13 @@ impl<T: AbstractData + Clone> AbstractData for Arc<T> {
         if self.has_spec(path) {
             Arc::make_mut(self).set_field(path, field, value);
         }
+    }
+
+    fn push_child(&mut self, path: &Path, field: &str, name: tf::Token) -> Result<(), DataError> {
+        if self.has_spec(path) {
+            Arc::make_mut(self).push_child(path, field, name)?;
+        }
+        Ok(())
     }
 
     fn erase_field(&mut self, path: &Path, field: &str) {
@@ -445,9 +619,21 @@ pub enum Patch {
     /// A spec created (or re-created, replacing a base spec) this transaction.
     /// Holds its whole field set, so reads ignore the base and commit
     /// reproduces it wholesale.
-    Created(SpecData),
+    Created {
+        /// The spec's type and every field it holds.
+        spec: SpecData,
+        /// Fields a write this transaction changed from the value the spec
+        /// held, or an erase removed, whatever they end holding, as
+        /// [`Edited`](Patch::Edited) records them, those of a spec the
+        /// create replaced among them.
+        changed: HashSet<String>,
+    },
     /// A pre-existing base spec erased in the overlay.
-    Tombstone,
+    Tombstone {
+        /// Fields a write changed before the erase, as the patch it replaced
+        /// recorded them.
+        changed: HashSet<String>,
+    },
     /// A pre-existing base spec with field-level edits staged over it. Only the
     /// touched fields are stored; untouched fields read through to the base.
     Edited {
@@ -456,16 +642,51 @@ pub enum Patch {
         set: Vec<(String, Value)>,
         /// Fields removed from the base this transaction. Disjoint from `set`.
         erased: HashSet<String>,
+        /// Fields a write this transaction changed from the value it staged
+        /// over, or an erase removed, whatever they end holding. C++
+        /// `SdfLayer::SetField` records a change for each write that changes
+        /// a field, so one changed and then put back still reports one. The
+        /// first write of a field is compared with the base once, at commit
+        /// ([`ChangeList::from_overlay`](super::ChangeList::from_overlay)).
+        changed: HashSet<String>,
+        /// The `primChildren` and `propertyChildren` lists a write this
+        /// transaction permuted, the same names in another order: C++ raises
+        /// a reorder for each such write, whatever the list ends holding.
+        reordered: HashSet<String>,
     },
 }
 
 impl Patch {
+    /// The fields a write changed while this patch was staged over `base`'s
+    /// spec at `path`, which a patch replacing it carries on. A first write
+    /// over a base spec, whose change is otherwise found at commit, counts
+    /// when it staged another value than the base holds; every field of a
+    /// created spec was written into it.
+    fn into_changed<D: AbstractData + ?Sized>(self, base: &D, path: &Path) -> HashSet<String> {
+        match self {
+            Patch::Created { spec, mut changed } => {
+                changed.extend(spec.fields.into_iter().map(|(field, _)| field));
+                changed
+            }
+            Patch::Tombstone { changed } => changed,
+            Patch::Edited { set, mut changed, .. } => {
+                let moved = set
+                    .into_iter()
+                    .filter(|(field, value)| !matches!(base.try_field(path, field), Ok(Some(held)) if *held == *value));
+                changed.extend(moved.map(|(field, _)| field));
+                changed
+            }
+        }
+    }
+
     /// A fresh field-level edit over a pre-existing base spec, with no staged
-    /// field writes and the given erased fields.
+    /// field writes and the given erased fields, each changed by its erase.
     fn edited(erased: HashSet<String>) -> Self {
         Patch::Edited {
             set: Vec::new(),
+            changed: erased.clone(),
             erased,
+            reordered: HashSet::new(),
         }
     }
 }
@@ -493,14 +714,14 @@ impl<T: AbstractData> CowData<T> {
     pub fn commit(&mut self) {
         for (path, patch) in self.overlay.drain() {
             match patch {
-                Patch::Created(spec) => {
+                Patch::Created { spec, .. } => {
                     self.base.create_spec(path.clone(), spec.ty);
                     for (field, value) in spec.fields {
                         self.base.set_field(&path, &field, value);
                     }
                 }
-                Patch::Tombstone => self.base.erase_spec(&path),
-                Patch::Edited { set, erased } => {
+                Patch::Tombstone { .. } => self.base.erase_spec(&path),
+                Patch::Edited { set, erased, .. } => {
                     for (field, value) in set {
                         self.base.set_field(&path, &field, value);
                     }
@@ -552,8 +773,8 @@ impl<T: AbstractData> CowData<T> {
             return Staged::Base;
         };
         match patch {
-            Patch::Created(spec) => Staged::Overlay(spec.get(field)),
-            Patch::Tombstone => Staged::Overlay(None),
+            Patch::Created { spec, .. } => Staged::Overlay(spec.get(field)),
+            Patch::Tombstone { .. } => Staged::Overlay(None),
             Patch::Edited { erased, .. } if erased.contains(field) => Staged::Overlay(None),
             Patch::Edited { set, .. } => match set.iter().find(|(f, _)| f == field) {
                 Some((_, value)) => Staged::Overlay(Some(value)),
@@ -583,7 +804,7 @@ impl<T: AbstractData> CowData<T> {
 impl<T: AbstractData> AbstractData for CowData<T> {
     fn has_spec(&self, path: &Path) -> bool {
         match self.staged(path) {
-            Some(Patch::Tombstone) => false,
+            Some(Patch::Tombstone { .. }) => false,
             // `Edited` exists only over a base spec, so the spec is present.
             Some(_) => true,
             None => self.base.has_spec(path),
@@ -599,8 +820,8 @@ impl<T: AbstractData> AbstractData for CowData<T> {
 
     fn spec_type(&self, path: &Path) -> Option<SpecType> {
         match self.staged(path) {
-            Some(Patch::Created(spec)) => Some(spec.ty),
-            Some(Patch::Tombstone) => None,
+            Some(Patch::Created { spec, .. }) => Some(spec.ty),
+            Some(Patch::Tombstone { .. }) => None,
             Some(Patch::Edited { .. }) | None => self.base.spec_type(path),
         }
     }
@@ -609,6 +830,41 @@ impl<T: AbstractData> AbstractData for CowData<T> {
         match self.staged_field(path, field) {
             Staged::Overlay(value) => Ok(value.map(Cow::Borrowed)),
             Staged::Base => self.base.try_field(path, field),
+        }
+    }
+
+    fn sample_times(&self, path: &Path) -> Result<Vec<f64>, DataError> {
+        match self.staged_field(path, FieldKey::TimeSamples.as_str()) {
+            Staged::Overlay(_) => field_times(self, path),
+            Staged::Base => self.base.sample_times(path),
+        }
+    }
+
+    fn query_time_sample(&self, path: &Path, time: f64) -> Result<Option<Cow<'_, Value>>, DataError> {
+        match self.staged_field(path, FieldKey::TimeSamples.as_str()) {
+            Staged::Overlay(_) => field_sample(self, path, time),
+            Staged::Base => self.base.query_time_sample(path, time),
+        }
+    }
+
+    fn time_sample_kind(&self, path: &Path, time: f64) -> Result<Option<vt::ValueKind>, DataError> {
+        match self.staged_field(path, FieldKey::TimeSamples.as_str()) {
+            Staged::Overlay(_) => Ok(field_sample(self, path, time)?.map(|value| vt::ValueKind::from(value.as_ref()))),
+            Staged::Base => self.base.time_sample_kind(path, time),
+        }
+    }
+
+    fn sample_kinds(&self, path: &Path) -> Result<Vec<vt::ValueKind>, DataError> {
+        match self.staged_field(path, FieldKey::TimeSamples.as_str()) {
+            Staged::Overlay(_) => field_kinds(self, path),
+            Staged::Base => self.base.sample_kinds(path),
+        }
+    }
+
+    fn bracketing_samples(&self, path: &Path, time: f64) -> Result<Option<Cow<'_, Value>>, DataError> {
+        match self.staged_field(path, FieldKey::TimeSamples.as_str()) {
+            Staged::Overlay(value) => Ok(value.map(Cow::Borrowed)),
+            Staged::Base => self.base.bracketing_samples(path, time),
         }
     }
 
@@ -621,9 +877,9 @@ impl<T: AbstractData> AbstractData for CowData<T> {
 
     fn list_fields(&self, path: &Path) -> Option<Vec<String>> {
         match self.staged(path) {
-            Some(Patch::Created(spec)) => Some(spec.fields.iter().map(|(k, _)| k.clone()).collect()),
-            Some(Patch::Tombstone) => None,
-            Some(Patch::Edited { set, erased }) => {
+            Some(Patch::Created { spec, .. }) => Some(spec.fields.iter().map(|(k, _)| k.clone()).collect()),
+            Some(Patch::Tombstone { .. }) => None,
+            Some(Patch::Edited { set, erased, .. }) => {
                 // Base fields in authored order minus the erased ones, then the
                 // newly-set fields appended — the same order commit reproduces.
                 let mut names: Vec<String> = self
@@ -660,10 +916,10 @@ impl<T: AbstractData> AbstractData for CowData<T> {
             .base
             .spec_paths()
             .into_iter()
-            .filter(|p| !matches!(self.overlay.get(p), Some(Patch::Tombstone)))
+            .filter(|p| !matches!(self.overlay.get(p), Some(Patch::Tombstone { .. })))
             .collect();
         for (path, patch) in &self.overlay {
-            if matches!(patch, Patch::Created(_)) && !self.base.has_spec(path) {
+            if matches!(patch, Patch::Created { .. }) && !self.base.has_spec(path) {
                 paths.push(path.clone());
             }
         }
@@ -672,12 +928,26 @@ impl<T: AbstractData> AbstractData for CowData<T> {
     }
 
     fn create_spec(&mut self, path: Path, ty: SpecType) {
-        self.overlay.insert(path, Patch::Created(SpecData::new(ty)));
+        let changed = match self.overlay.remove(&path) {
+            Some(patch) => patch.into_changed(&self.base, &path),
+            None => HashSet::new(),
+        };
+        self.overlay.insert(
+            path,
+            Patch::Created {
+                spec: SpecData::new(ty),
+                changed,
+            },
+        );
     }
 
     fn erase_spec(&mut self, path: &Path) {
         if self.base.has_spec(path) {
-            self.overlay.insert(path.clone(), Patch::Tombstone);
+            let changed = match self.overlay.remove(path) {
+                Some(patch) => patch.into_changed(&self.base, path),
+                None => HashSet::new(),
+            };
+            self.overlay.insert(path.clone(), Patch::Tombstone { changed });
         } else {
             // A spec that never reached the base needs no tombstone; dropping the
             // staged entry restores the (absent) base view.
@@ -697,17 +967,109 @@ impl<T: AbstractData> AbstractData for CowData<T> {
                 return;
             }
         }
+        // A child-name list a write permutes raises a reorder whatever the list
+        // ends holding, so its write reads the list it replaces, from the base
+        // on a first write. Every other field is compared with the base only
+        // at commit.
+        //
+        // TODO(perf): each write of a child-name list that does not only
+        // append hashes both lists until one write permutes it; a batch
+        // adding many children one at a time pays it per child.
+        let permutes = sdf::is_children_field(field)
+            && matches!(self.overlay.get(path), Some(Patch::Edited { reordered, .. }) if !reordered.contains(field))
+            && matches!(self.try_field(path, field), Ok(Some(held)) if super::change::permutes(field, &held, &value));
         match self.overlay.get_mut(path).expect("entry ensured above") {
-            Patch::Created(spec) => spec.add(field, value),
-            Patch::Edited { set, erased } => {
+            Patch::Created { spec, changed } => {
+                if !changed.contains(field) && spec.get(field).is_some_and(|held| *held != value) {
+                    changed.insert(field.to_owned());
+                }
+                spec.add(field, value);
+            }
+            Patch::Edited {
+                set,
+                erased,
+                changed,
+                reordered,
+            } => {
+                if permutes {
+                    reordered.insert(field.to_owned());
+                }
                 erased.remove(field);
                 match set.iter_mut().find(|(f, _)| f == field) {
-                    Some(slot) => slot.1 = value,
+                    Some(slot) => {
+                        if !changed.contains(field) && slot.1 != value {
+                            changed.insert(field.to_owned());
+                        }
+                        slot.1 = value;
+                    }
                     None => set.push((field.to_owned(), value)),
                 }
             }
-            Patch::Tombstone => debug_assert!(false, "set_field on erased spec at {path}"),
+            Patch::Tombstone { .. } => debug_assert!(false, "set_field on erased spec at {path}"),
         }
+    }
+
+    /// Appends in place to a list the overlay stages; a list the base holds is
+    /// copied into the overlay once, on the first append. An append changes
+    /// the list it extends, and never permutes it.
+    fn push_child(&mut self, path: &Path, field: &str, name: tf::Token) -> Result<(), DataError> {
+        if !self.overlay.contains_key(path) {
+            if !self.base.has_spec(path) {
+                debug_assert!(false, "push_child on absent spec at {path}");
+                return Ok(());
+            }
+            // The base list is read before the patch is staged, so a list that
+            // fails to decode leaves the overlay as it was.
+            let mut names = match self.base.try_field(path, field)?.map(Cow::into_owned) {
+                Some(Value::TokenVec(names)) => names,
+                _ => Vec::new(),
+            };
+            names.push(name);
+            let patch = Patch::Edited {
+                set: vec![(field.to_owned(), Value::TokenVec(names))],
+                erased: HashSet::new(),
+                changed: HashSet::new(),
+                reordered: HashSet::new(),
+            };
+            self.overlay.insert(path.clone(), patch);
+            return Ok(());
+        }
+        match self.overlay.get_mut(path).expect("entry ensured above") {
+            Patch::Created { spec, changed } => {
+                if !changed.contains(field) && spec.contains(field) {
+                    changed.insert(field.to_owned());
+                }
+                push_token(spec, field, name);
+            }
+            Patch::Edited {
+                set, erased, changed, ..
+            } => {
+                if let Some((_, value)) = set.iter_mut().find(|(f, _)| f == field) {
+                    if !changed.contains(field) {
+                        changed.insert(field.to_owned());
+                    }
+                    if let Value::TokenVec(names) = value {
+                        names.push(name);
+                    } else {
+                        *value = Value::TokenVec(vec![name]);
+                    }
+                } else {
+                    let held = if erased.remove(field) {
+                        None
+                    } else {
+                        self.base.try_field(path, field)?
+                    };
+                    let mut names = match held.map(Cow::into_owned) {
+                        Some(Value::TokenVec(names)) => names,
+                        _ => Vec::new(),
+                    };
+                    names.push(name);
+                    set.push((field.to_owned(), Value::TokenVec(names)));
+                }
+            }
+            Patch::Tombstone { .. } => debug_assert!(false, "push_child on erased spec at {path}"),
+        }
+        Ok(())
     }
 
     fn erase_field(&mut self, path: &Path, field: &str) {
@@ -725,11 +1087,22 @@ impl<T: AbstractData> AbstractData for CowData<T> {
             return;
         }
         match self.overlay.get_mut(path).expect("entry present") {
-            Patch::Created(spec) => {
+            Patch::Created { spec, changed } => {
+                if spec.get(field).is_some() {
+                    changed.insert(field.to_owned());
+                }
                 spec.remove(field);
             }
-            Patch::Tombstone => {}
-            Patch::Edited { set, erased } => {
+            Patch::Tombstone { .. } => {}
+            Patch::Edited {
+                set, erased, changed, ..
+            } => {
+                // The erase changes the field when it removes a staged value
+                // or one the base holds that no earlier erase removed.
+                let staged = set.iter().any(|(f, _)| f == field);
+                if staged || (base_has_field && !erased.contains(field)) {
+                    changed.insert(field.to_owned());
+                }
                 set.retain(|(f, _)| f != field);
                 if base_has_field {
                     erased.insert(field.to_owned());
@@ -748,6 +1121,15 @@ enum Staged<'a> {
     Base,
 }
 
+/// Appends `name` to the token list `field` of `spec`, which becomes the list
+/// of `name` alone where it holds none.
+fn push_token(spec: &mut SpecData, field: &str, name: tf::Token) {
+    match spec.get_mut(field) {
+        Some(Value::TokenVec(names)) => names.push(name),
+        _ => spec.add(field, Value::TokenVec(vec![name])),
+    }
+}
+
 /// The [`AbstractData::field_mask`] of `fields`, given which one a spec
 /// authors.
 pub(crate) fn mask_of(fields: &[&str], mut authors: impl FnMut(&str) -> bool) -> u32 {
@@ -759,10 +1141,98 @@ pub(crate) fn mask_of(fields: &[&str], mut authors: impl FnMut(&str) -> bool) ->
         .fold(0, |mask, (bit, _)| mask | 1 << bit)
 }
 
+/// Reads the sample times of the `timeSamples` field at `path`, read whole.
+pub(crate) fn field_times<D: AbstractData + ?Sized>(data: &D, path: &Path) -> Result<Vec<f64>, DataError> {
+    Ok(match data.try_field(path, FieldKey::TimeSamples.as_str())?.as_deref() {
+        Some(Value::TimeSamples(samples)) => samples.iter().map(|(t, _)| *t).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// The kind of each sample in the `timeSamples` field at `path`, in time
+/// order, read whole once.
+pub(crate) fn field_kinds<D: AbstractData + ?Sized>(data: &D, path: &Path) -> Result<Vec<vt::ValueKind>, DataError> {
+    Ok(match data.try_field(path, FieldKey::TimeSamples.as_str())?.as_deref() {
+        Some(Value::TimeSamples(samples)) => samples.iter().map(|(_, value)| vt::ValueKind::from(value)).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// Finds the sample at exactly `time` in the `timeSamples` field at `path`,
+/// read whole.
+pub(crate) fn field_sample<'a, D: AbstractData + ?Sized>(
+    data: &'a D,
+    path: &Path,
+    time: f64,
+) -> Result<Option<Cow<'a, Value>>, DataError> {
+    let find = |samples: &TimeSampleMap| {
+        samples
+            .binary_search_by(|(t, _)| sdf::compare_sample_times(*t, time))
+            .ok()
+    };
+    Ok(match data.try_field(path, FieldKey::TimeSamples.as_str())? {
+        Some(Cow::Borrowed(Value::TimeSamples(samples))) => find(samples).map(|i| Cow::Borrowed(&samples[i].1)),
+        Some(Cow::Owned(Value::TimeSamples(mut samples))) => {
+            find(&samples).map(|i| Cow::Owned(samples.swap_remove(i).1))
+        }
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sdf::path;
+
+    #[test]
+    fn sample_times_kinds() -> Result<(), DataError> {
+        let mut data = Data::new();
+        let (x, y) = (path("/A.x").unwrap(), path("/A.y").unwrap());
+        for p in [&x, &y] {
+            data.create_spec(p.clone(), SpecType::Attribute);
+        }
+        let samples = vec![(0.0, Value::ValueBlock), (10.0, Value::Double(2.0))];
+        data.set_field(&x, "timeSamples", Value::TimeSamples(samples));
+        data.set_field(&y, "timeSamples", Value::ValueBlock);
+
+        assert_eq!(data.sample_times(&x)?, [0.0, 10.0]);
+        assert_eq!(data.time_sample_kind(&x, 0.0)?, Some(vt::ValueKind::ValueBlock));
+        assert_eq!(data.time_sample_kind(&x, 10.0)?, Some(vt::ValueKind::Double));
+        assert_eq!(data.time_sample_kind(&x, 5.0)?, None);
+        assert_eq!(
+            data.sample_kinds(&x)?,
+            [vt::ValueKind::ValueBlock, vt::ValueKind::Double]
+        );
+        assert!(data.sample_times(&y)?.is_empty());
+        assert!(data.sample_kinds(&y)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn time_samples_whole() -> Result<(), DataError> {
+        let mut data = Data::new();
+        let (x, y, z) = (path("/A.x").unwrap(), path("/A.y").unwrap(), path("/A.z").unwrap());
+        for p in [&x, &y, &z] {
+            data.create_spec(p.clone(), SpecType::Attribute);
+        }
+        let samples = vec![(0.0, Value::Double(1.0)), (10.0, Value::Double(2.0))];
+        data.set_field(&x, "timeSamples", Value::TimeSamples(samples));
+        data.set_field(&y, "timeSamples", Value::ValueBlock);
+
+        assert_eq!(data.bracketing_time_samples(&x, 5.0)?, Some((0.0, 10.0)));
+        assert_eq!(data.query_time_sample(&x, 10.0)?.as_deref(), Some(&Value::Double(2.0)));
+        assert_eq!(data.query_time_sample(&x, 5.0)?, None);
+        assert_eq!(data.bracketing_time_samples(&y, 5.0)?, None);
+        assert_eq!(data.bracketing_time_samples(&z, 5.0)?, None);
+        assert_eq!(data.query_time_sample(&z, 0.0)?, None);
+        // A read at a time is lent the whole field, a block included.
+        let whole = data.bracketing_samples(&x, 5.0)?.expect("x is authored");
+        assert!(matches!(whole, Cow::Borrowed(Value::TimeSamples(samples)) if samples.len() == 2));
+        assert_eq!(data.bracketing_samples(&y, 5.0)?.as_deref(), Some(&Value::ValueBlock));
+        assert_eq!(data.bracketing_samples(&z, 5.0)?, None);
+        assert_eq!([&x, &y, &z].map(|p| data.num_time_samples(p).unwrap()), [2, 0, 0]);
+        Ok(())
+    }
 
     /// Data shared across threads: a layer on each reads it.
     #[test]

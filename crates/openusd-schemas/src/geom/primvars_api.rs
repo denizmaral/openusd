@@ -610,6 +610,7 @@ fn inherit(prim: &usd::Prim, inherited: &[Primvar], accept_all: bool) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use openusd::usd::Property;
     use openusd::vt;
     use std::fs;
 
@@ -691,7 +692,7 @@ mod tests {
     #[test]
     fn builder_one_transaction() -> Result {
         let mesh = mesh()?;
-        let commits = crate::tests::commits(mesh.stage());
+        let (commits, _sink) = crate::tests::commits(mesh.stage());
         let primvar = mesh
             .primvar_builder("st", "float[]")
             .interpolation(Interpolation::FaceVarying)
@@ -751,7 +752,7 @@ mod tests {
     #[test]
     fn scalar_indices_author_nothing() -> Result {
         let mesh = mesh()?;
-        let commits = crate::tests::commits(mesh.stage());
+        let (commits, _sink) = crate::tests::commits(mesh.stage());
         for builder in [
             mesh.primvar_builder("x", "float").set(1.0_f32).indices(vec![0]),
             mesh.primvar_builder("x", "float").set(1.0_f32).unindexed(),
@@ -773,7 +774,7 @@ mod tests {
     #[test]
     fn builder_joins_edit() -> Result {
         let mesh = mesh()?;
-        let commits = crate::tests::commits(mesh.stage());
+        let (commits, _sink) = crate::tests::commits(mesh.stage());
         mesh.stage().edit(|edit| {
             let prim = edit.prim(mesh.path().clone())?;
             prim.attribute_builder("other", "double").set(1.0).build()?;
@@ -951,9 +952,7 @@ mod tests {
             "primvars:displayColor",
         ];
         let order = order.into_iter().map(tf::Token::from).collect();
-        mesh.prim()
-            .clone()
-            .set_metadata("propertyOrder", vt::Value::TokenVec(order))?;
+        mesh.prim().set_metadata("propertyOrder", vt::Value::TokenVec(order))?;
 
         assert_eq!(
             names(&mesh.primvars()?),
@@ -1080,7 +1079,7 @@ mod tests {
             .build()?;
         assert!(!primvar.indices_attr().is_defined()?);
 
-        let commits = crate::tests::commits(mesh.stage());
+        let (commits, _sink) = crate::tests::commits(mesh.stage());
         assert!(mesh.block_primvar("x")?);
         assert_eq!(commits.get(), 1);
         assert!(primvar.indices_attr().resolve_info()?.value_is_blocked());
@@ -1102,7 +1101,7 @@ mod tests {
     #[test]
     fn block_undefined_noop() -> Result {
         let mesh = mesh()?;
-        let commits = crate::tests::commits(mesh.stage());
+        let (commits, _sink) = crate::tests::commits(mesh.stage());
         assert!(!mesh.block_primvar("nope")?);
         assert_eq!(commits.get(), 0);
         assert!(!mesh.has_primvar("nope")?);
@@ -1292,7 +1291,7 @@ mod tests {
         let s = chain()?;
         valued(&s[1], "u1", None)?;
         valued(&s[3], "u1", None)?
-            .into_attribute()
+            .attribute()
             .set_metadata(tokens::INTERPOLATION, vt::Value::Token(tf::Token::from("frobosity")))?;
 
         assert!(s[4].inheritable_primvars()?.is_empty());

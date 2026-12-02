@@ -149,9 +149,11 @@ def "Model" (
     let resynced: Rc<RefCell<Vec<sdf::Path>>> = Rc::new(RefCell::new(Vec::new()));
     let _token = {
         let resynced = resynced.clone();
-        stage.add_sink(move |_stage: &Stage, change: &usd::CommittedChange<'_>| {
-            resynced.borrow_mut().extend(change.resynced.iter().cloned());
-        })?
+        stage.add_sink(usd::ObjectsSink(
+            move |_stage: &Stage, change: &usd::ObjectsChanged<'_>| {
+                resynced.borrow_mut().extend(change.resynced.iter().cloned());
+            },
+        ))?
     };
 
     // Author into the clip layer through the stage. The clip cache and the graph
@@ -179,6 +181,55 @@ def "Model" (
         resynced.borrow().contains(&sdf::path("/Model")?),
         "the clip set's anchor must be reported, got {:?}",
         resynced.borrow()
+    );
+    Ok(())
+}
+
+/// A reload of the layer authoring the clip set, after a read through it, is
+/// what the next read sees: the clip the reloaded set names sources the value,
+/// not the one the earlier read opened.
+#[test]
+fn clip_anchor_reload() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = |clip: &str| {
+        format!(
+            r#"#usda 1.0
+
+def "Model" (
+    clips = {{
+        dictionary default = {{
+            asset[] assetPaths = [@./{clip}@]
+            string primPath = "/Clip"
+            double2[] active = [(0, 0)]
+        }}
+    }}
+)
+{{
+    double size
+}}
+"#
+        )
+    };
+    fs::write(dir.path().join("root.usda"), root("a.usda"))?;
+    fs::write(dir.path().join("a.usda"), CLIP_BODY)?;
+    fs::write(dir.path().join("b.usda"), CLIP_BODY.replace("42.0", "7.0"))?;
+
+    let stage = Stage::open(dir.path().join("root.usda").to_str().unwrap())?;
+    let query = stage.attribute_query("/Model.size")?;
+    assert_eq!(agreed(&stage, &query, "/Model.size", 0.0)?, Some(42.0));
+
+    fs::write(dir.path().join("root.usda"), root("b.usda"))?;
+    let root_identifier = layer_by_leaf(&stage, "root.usda");
+    let reloaded = stage
+        .layer(&root_identifier)?
+        .expect("the root layer is loaded")
+        .reload(true)?;
+    assert!(reloaded, "the root layer changed on disk");
+
+    assert_eq!(
+        agreed(&stage, &query, "/Model.size", 0.0)?,
+        Some(7.0),
+        "the reloaded clip set reads the clip it names now"
     );
     Ok(())
 }
@@ -510,9 +561,11 @@ fn unculled_dependent_resyncs() -> Result<()> {
     let resynced: Rc<RefCell<Vec<sdf::Path>>> = Rc::new(RefCell::new(Vec::new()));
     let _token = {
         let resynced = resynced.clone();
-        stage.add_sink(move |_stage: &Stage, change: &usd::CommittedChange<'_>| {
-            resynced.borrow_mut().extend(change.resynced.iter().cloned());
-        })?
+        stage.add_sink(usd::ObjectsSink(
+            move |_stage: &Stage, change: &usd::ObjectsChanged<'_>| {
+                resynced.borrow_mut().extend(change.resynced.iter().cloned());
+            },
+        ))?
     };
 
     // An `over` in the referenced layer: inert, so the spec tier handles it. The

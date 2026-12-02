@@ -154,6 +154,7 @@ fn stream(s: &mut String, value: &Value) {
                 s.push('\n');
             }
         }
+        Value::Spline(spline) => display(s, spline),
         Value::ValueBlock => s.push_str("None"),
         Value::ValueVec(v) => separated(s, ARRAY, v, stream),
         Value::TimeCode(v) => time_code(s, v),
@@ -235,7 +236,7 @@ fn vector<T>(s: &mut String, items: &[T], item: impl Fn(&mut String, &T)) {
 
 /// `{'key': value}`, a `VtDictionary`'s stream, sorted by key as its
 /// `std::map` is.
-fn dictionary(s: &mut String, dict: &Dictionary) {
+pub(crate) fn dictionary(s: &mut String, dict: &Dictionary) {
     let mut entries: Vec<_> = dict.iter().collect();
     entries.sort_by_key(|(key, _)| *key);
     separated(s, ["{", "}"], &entries, |s, (key, value)| {

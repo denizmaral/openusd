@@ -335,9 +335,8 @@ fn metadata_traits() -> Result<()> {
         None,
         "a property falls back to its definition only"
     );
-    let normals = normals
-        .set_interpolation(Token::new("faceVarying"))?
-        .set_element_size(3)?;
+    normals.set_interpolation(Token::new("faceVarying"))?;
+    normals.set_element_size(3)?;
     assert_eq!(normals.interpolation()?, Some(Token::new("faceVarying")));
     assert_eq!(normals.element_size()?, Some(3));
     Ok(())
@@ -363,10 +362,9 @@ fn xform_cache_stage(shift: f64) -> Result<Stage, SchemaError> {
         "/RootPrim/Scope/Bar",
     ] {
         Xform::define(&stage, path)?.set_transform(step)?;
-        stage
-            .attribute(format!("{path}.xformOp:transform"))?
-            .set_at(step * step, TimeCode::new(1.0 + shift))?
-            .set_at(step * step * step, TimeCode::new(2.0 + shift))?;
+        let attr = stage.attribute(format!("{path}.xformOp:transform"))?;
+        attr.set_at(step * step, TimeCode::new(1.0 + shift))?;
+        attr.set_at(step * step * step, TimeCode::new(2.0 + shift))?;
     }
     xform(&stage, "/RootPrim/Scope/Foo/Bar")?.set_xform_op_order(["!resetXformStack!", "xformOp:transform"])?;
     Ok(stage)
@@ -1019,6 +1017,49 @@ fn model_token_round_trip() {
     assert_eq!(geom::CardGeometry::FromTexture.as_token(), "fromTexture");
     assert_eq!(geom::CardGeometry::from_token("box"), Some(geom::CardGeometry::Box));
     assert_eq!(geom::CardGeometry::from_token("bogus"), None);
+
+    assert_eq!(geom::CardVisibility::default(), geom::CardVisibility::Inherited);
+    assert_eq!(geom::CardVisibility::Simple.as_token(), "simple");
+    assert_eq!(
+        geom::CardVisibility::from_token("full"),
+        Some(geom::CardVisibility::Full)
+    );
+    assert_eq!(geom::CardVisibility::from_token("bogus"), None);
+}
+
+/// `model:cardVisibility` reads its declared fallback until a layer authors
+/// it.
+#[test]
+fn card_visibility_fallback() -> Result<()> {
+    let stage = memory()?;
+    let model = geom::ModelAPI::apply(Xform::define(&stage, "/Model")?.prim())?;
+    assert_eq!(model.model_card_visibility()?, Some(geom::CardVisibility::Inherited));
+
+    model
+        .create_model_card_visibility_attr()?
+        .set(geom::CardVisibility::Simple)?;
+    assert_eq!(model.model_card_visibility()?, Some(geom::CardVisibility::Simple));
+    Ok(())
+}
+
+/// Each back plate applied to a camera reads its properties under its own
+/// instance name, falling back to what the schema declares.
+#[test]
+fn back_plate_fallbacks() -> Result<()> {
+    let stage = memory()?;
+    let camera = Camera::define(&stage, "/Cam")?;
+    let plate = geom::BackPlateAPI::apply(camera.prim(), "main")?;
+    assert_eq!(plate.plate_visibility_attr().name(), "backPlate:main:plateVisibility");
+    assert_eq!(plate.plate_visibility()?, Some(geom::PlateVisibility::Solo));
+    assert_eq!(plate.depth_normalizing_factor()?, Some(1.0));
+    assert_eq!(plate.scale_tweak()?, Some(gf::vec2f(1.0, 1.0)));
+
+    let names: Vec<_> = geom::BackPlateAPI::all(camera.prim())?
+        .iter()
+        .map(|plate| plate.name().clone())
+        .collect();
+    assert_eq!(names, [Token::from("main")]);
+    Ok(())
 }
 
 /// An in-memory stage carrying the schema data, which is what makes a prim its
@@ -1063,9 +1104,9 @@ fn basis_curves_roundtrip() -> Result<()> {
     ]))?;
     c.create_curve_vertex_counts_attr()?.set(vt::Value::IntVec(vec![2]))?;
     c.create_type_attr()?.set(vt::Value::Token("linear".into()))?;
-    c.create_widths_attr()?
-        .set_metadata(geom::tokens::INTERPOLATION, vt::Value::Token("vertex".into()))?
-        .set(vt::Value::FloatVec(vec![0.1, 0.1]))?;
+    let attr = c.create_widths_attr()?;
+    attr.set_metadata(geom::tokens::INTERPOLATION, vt::Value::Token("vertex".into()))?;
+    attr.set(vt::Value::FloatVec(vec![0.1, 0.1]))?;
 
     let c = BasisCurves::get(&stage, "/C")?.expect("BasisCurves");
     assert_eq!(c.curve_vertex_counts_attr().get()?, Some(vt::Value::IntVec(vec![2])));
@@ -1417,7 +1458,7 @@ mod bbox_cache {
         Ok(usd::Stage::builder()
             .schema_registry(openusd_schemas::schema_registry())
             .load(load)
-            .open(&format!("fixtures/bbox_cache/{name}"))?)
+            .open(format!("fixtures/bbox_cache/{name}"))?)
     }
 
     fn range(min: [f64; 3], max: [f64; 3]) -> gf::Range3d {
@@ -1815,7 +1856,8 @@ mod bbox_cache {
         let stage = usd::Stage::builder()
             .schema_registry(openusd_schemas::schema_registry())
             .in_memory("anon.usda")?;
-        let model = stage.define_typed_prim("/Model", "Xform")?.set_kind("component")?;
+        let model = stage.define_typed_prim("/Model", "Xform")?;
+        model.set_kind("component")?;
         stage.define_typed_prim("/Model/Geom", "Xform")?;
         let ball = Sphere::define(&stage, "/Model/Geom/ball")?;
         let hint = [gf::vec3f(-5.0, -5.0, -5.0), gf::vec3f(5.0, 5.0, 5.0)];
@@ -1840,7 +1882,7 @@ mod bbox_cache {
         ] {
             let stage = usd::Stage::builder()
                 .schema_registry(openusd_schemas::schema_registry())
-                .open(&format!("{assets}/{file}"))?;
+                .open(format!("{assets}/{file}"))?;
             let prim = stage.prim(sdf::path(path)?)?;
             assert!(prim.is_model()?, "{path}");
             let hint = ModelAPI::from_prim_unchecked(prim.clone())

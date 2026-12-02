@@ -3,15 +3,14 @@
 //!
 //! Like [`Prim`], the handle is freely [`Clone`], holds no borrow on the
 //! composition cache, and re-acquires state from the [`Stage`] per call. Its
-//! fluent setters take `self` by value and return `Self`, so writes chain in a
-//! single statement that ends with the final handle bound.
+//! setters borrow the handle, as C++ `UsdAttribute`'s are `const`.
 
 use std::cell::RefCell;
-use std::sync::Arc;
 
+use super::stage::Pin;
 use super::{
     ListPosition, Object, Prim, PrimTypeInfo, ResolveInfo, ResolveInfoSource, SpecSite, Stage, StageAuthoringError,
-    StageEdit, TimeCode, TypeConflict, authoring, interp, list_edit,
+    StageEdit, TimeCode, TypeConflict, authoring, list_edit,
 };
 use crate::Result;
 use crate::gf;
@@ -19,6 +18,7 @@ use crate::pcp;
 use crate::pcp::AttributeValueSource;
 use crate::sdf;
 use crate::tf;
+use crate::ts;
 use crate::vt;
 
 /// An attribute to author, and everything it is authored with.
@@ -34,7 +34,7 @@ use crate::vt;
 /// one a stronger layer already authored, keeps the declaration it has.
 ///
 /// A builder from [`Prim`] or [`Stage`] commits on its own; one from a
-/// [`PrimEdit`](super::PrimEdit) or a [`StageEdit`](super::StageEdit), or
+/// [`PrimEdit`](super::PrimEdit) or a [`StageEdit`], or
 /// handed to one with [`in_edit`](Self::in_edit), joins that transaction
 /// instead.
 #[derive(Debug)]
@@ -209,7 +209,7 @@ impl<'a> AttributeBuilder<'a> {
     /// it, as one edit of the target layer.
     ///
     /// A builder that came from a [`PrimEdit`](super::PrimEdit) or a
-    /// [`StageEdit`](super::StageEdit) is queued into that transaction instead,
+    /// [`StageEdit`] is queued into that transaction instead,
     /// and the handle reads nothing until the transaction commits.
     pub fn build(mut self) -> Result<Attribute, StageAuthoringError> {
         let batch = self.batch.take();
@@ -320,8 +320,8 @@ impl Attribute {
     /// opinion so weaker layers don't bubble up through composition; use
     /// the Sdf-tier `Spec::remove` directly if you instead want to clear the
     /// local opinion entirely.
-    pub fn set_variability(self, v: sdf::Variability) -> Result<Self, StageAuthoringError> {
-        self.edit(|spec| {
+    pub fn set_variability(&self, v: sdf::Variability) -> Result<(), StageAuthoringError> {
+        authoring::author::<Self>(&self.stage, &self.path, |spec| {
             spec.set(sdf::FieldKey::Variability.as_str(), vt::Value::Variability(v));
             Ok(())
         })
@@ -329,8 +329,8 @@ impl Attribute {
 
     /// Set the attribute's `custom` flag. Always authors an explicit
     /// opinion (see [`Attribute::set_variability`] for the rationale).
-    pub fn set_custom(self, custom: bool) -> Result<Self, StageAuthoringError> {
-        self.edit(|spec| {
+    pub fn set_custom(&self, custom: bool) -> Result<(), StageAuthoringError> {
+        authoring::author::<Self>(&self.stage, &self.path, |spec| {
             spec.set(sdf::FieldKey::Custom.as_str(), vt::Value::Bool(custom));
             Ok(())
         })
@@ -338,7 +338,7 @@ impl Attribute {
 
     /// Set the attribute's default value. The convenience spelling of
     /// `set_at(value, None)`; mirrors C++ `UsdAttribute::Set(value)`.
-    pub fn set(self, value: impl Into<vt::Value>) -> Result<Self, StageAuthoringError> {
+    pub fn set(&self, value: impl Into<vt::Value>) -> Result<(), StageAuthoringError> {
         self.set_at(value, None)
     }
 
@@ -352,9 +352,10 @@ impl Attribute {
     /// `point3f` or `double`), so a layer never holds a value of a kind it
     /// does not declare. The value is then written as validated, never
     /// recast against the local declaration. A spec the target lacks is
-    /// stamped first from the declaration composition finds — the schema's,
-    /// else the strongest authored spec's (C++
-    /// `UsdStage::_CreatePropertySpecForEditing`).
+    /// stamped first, in a transaction of its own, from the declaration
+    /// composition finds — the schema's, else the strongest authored spec's
+    /// (C++ `UsdStage::_CreatePropertySpecForEditing`) — so an observer hears
+    /// the attribute appear, then its value change.
     ///
     /// `time` is `None` to author the default value, or `Some(tc)` (a
     /// [`usd::TimeCode`](super::TimeCode), which a bare `TimeCode` coerces
@@ -370,15 +371,48 @@ impl Attribute {
     /// the target's namespace (C++ `_StageValueToFieldXf`); both read back
     /// unchanged.
     pub fn set_at(
-        self,
+        &self,
         value: impl Into<vt::Value>,
         time: impl Into<Option<super::TimeCode>>,
-    ) -> Result<Self, StageAuthoringError> {
+    ) -> Result<(), StageAuthoringError> {
         let schema = self.stage.prim_type_info_composed(self.path.prim_path())?;
         let plan = self.plan_authoring(vec![(value.into(), time.into())], false, None, &schema)?;
-        self.stage
-            .with_target_layer_at(&self.path, |layer, spec_path| plan.write(layer.data_mut(), &spec_path))?;
-        Ok(self)
+        plan.author(&self.stage, &self.path, |plan, layer, spec_path| {
+            plan.write(layer.data_mut(), &spec_path)
+        })
+    }
+
+    /// Set the attribute's spline at the edit target (C++
+    /// `UsdAttribute::SetSpline`), which the attribute then reads at every
+    /// numeric time its target authors no sample for.
+    ///
+    /// The spline must be one the composed declaration takes
+    /// ([`sdf::ValueTypeName::validate_spline`]): of the attribute's own
+    /// floating-point type, or time-valued and of doubles for a `timecode`
+    /// attribute. It is in stage time, and is retimed into the target's as a
+    /// sample's time is ([`set_at`](Self::set_at)). The spec is prepared like
+    /// a value write.
+    pub fn set_spline(&self, mut spline: ts::Spline) -> Result<(), StageAuthoringError> {
+        let schema = self.stage.prim_type_info_composed(self.path.prim_path())?;
+        let ensure = authoring::plan_property_spec(&self.stage, &self.path, sdf::SpecType::Attribute, None, &schema)?;
+        let declared = self.composed_type(&ensure, &schema)?;
+        declared.validate_spline(&spline)?;
+        let plan = AttributeAuthoringPlan {
+            effective: Some(declared),
+            ensure,
+            values: Vec::new(),
+            clear: false,
+        };
+        // A spline the target's offset cannot retime is refused, where a
+        // value mapped in passing would be left in stage time.
+        let offset = self.stage.spec_time_offset();
+        if !offset.is_identity() {
+            spline.retime(offset.offset, offset.scale)?;
+        }
+        let spline = vt::Value::Spline(spline);
+        plan.author(&self.stage, &self.path, |plan, layer, spec_path| {
+            plan.set_spline(layer.data_mut(), &spec_path, spline)
+        })
     }
 
     /// Block opinions from weaker layers: every local value opinion is
@@ -387,30 +421,32 @@ impl Attribute {
     /// block). The spec is prepared like a write — stamped when the target
     /// lacks it, its local declaration read fallibly — and the `timeSamples`
     /// field is erased whole, without decoding samples the block discards.
-    pub fn block(self) -> Result<Self, StageAuthoringError> {
+    pub fn block(&self) -> Result<(), StageAuthoringError> {
         let schema = self.stage.prim_type_info_composed(self.path.prim_path())?;
         let plan = self.plan_authoring(Vec::new(), false, None, &schema)?;
-        self.stage
-            .with_target_layer_at(&self.path, |layer, spec_path| plan.block(layer.data_mut(), &spec_path))?;
-        Ok(self)
+        plan.author(&self.stage, &self.path, |plan, layer, spec_path| {
+            plan.block(layer.data_mut(), &spec_path)
+        })
     }
 
-    /// Remove every local value opinion — `default` and the whole
-    /// `timeSamples` field — from the edit target (C++ `UsdAttribute::Clear`),
-    /// so weaker layers' opinions resolve again. A target holding no spec is
-    /// left alone, and the sample field is erased without decoding it.
-    pub fn clear(self) -> Result<Self, StageAuthoringError> {
-        self.edit_existing(|spec| {
+    /// Remove every local value opinion — `default`, the whole `timeSamples`
+    /// field and the spline — from the edit target (C++
+    /// `UsdAttribute::Clear`), so weaker layers' opinions resolve again. A
+    /// target holding no spec is left alone, and the sample field is erased
+    /// without decoding it.
+    pub fn clear(&self) -> Result<(), StageAuthoringError> {
+        authoring::edit_existing::<Self>(&self.stage, &self.path, |spec| {
             spec.clear_default();
             spec.erase(sdf::FieldKey::TimeSamples.as_str());
+            spec.clear_spline();
             Ok(())
         })
     }
 
     /// Remove the local `default` opinion (C++ `UsdAttribute::ClearDefault`);
     /// a target holding no spec is left alone.
-    pub fn clear_default(self) -> Result<Self, StageAuthoringError> {
-        self.edit_existing(|spec| {
+    pub fn clear_default(&self) -> Result<(), StageAuthoringError> {
+        authoring::edit_existing::<Self>(&self.stage, &self.path, |spec| {
             spec.clear_default();
             Ok(())
         })
@@ -421,12 +457,12 @@ impl Attribute {
     /// inverse-mapped time, through the fallible sample-map update, so a
     /// malformed map is an error. A missing sample, a
     /// whole-field block and a target holding no spec are left alone.
-    pub fn clear_at(self, time: impl Into<Option<super::TimeCode>>) -> Result<Self, StageAuthoringError> {
+    pub fn clear_at(&self, time: impl Into<Option<super::TimeCode>>) -> Result<(), StageAuthoringError> {
         let Some(time) = time.into() else {
             return self.clear_default();
         };
         let spec_time = self.stage.map_to_spec_time(time.value());
-        self.edit_existing(|spec| {
+        authoring::edit_existing::<Self>(&self.stage, &self.path, |spec| {
             spec.erase_time_sample(spec_time)?;
             Ok(())
         })
@@ -438,9 +474,9 @@ impl Attribute {
     /// one stamped from its declaration first, and a handle nothing defines
     /// is an error. The local spec's values must fit the new type, on the
     /// terms [`sdf::AttributeSpecMut::set_type_name`] states.
-    pub fn set_type_name(self, type_name: impl Into<sdf::ValueTypeName>) -> Result<Self, StageAuthoringError> {
+    pub fn set_type_name(&self, type_name: impl Into<sdf::ValueTypeName>) -> Result<(), StageAuthoringError> {
         let type_name = type_name.into();
-        self.edit(|spec| Ok(spec.set_type_name(type_name)?))
+        authoring::author::<Self>(&self.stage, &self.path, |spec| Ok(spec.set_type_name(type_name)?))
     }
 
     /// The composed `colorSpace` metadata, falling back to what the
@@ -463,9 +499,9 @@ impl Attribute {
 
     /// Author the `colorSpace` metadata on the edit target (C++
     /// `UsdAttribute::SetColorSpace`).
-    pub fn set_color_space(self, color_space: impl Into<tf::Token>) -> Result<Self, StageAuthoringError> {
+    pub fn set_color_space(&self, color_space: impl Into<tf::Token>) -> Result<(), StageAuthoringError> {
         let color_space = color_space.into();
-        self.edit(|spec| {
+        authoring::author::<Self>(&self.stage, &self.path, |spec| {
             spec.set_color_space(color_space);
             Ok(())
         })
@@ -473,7 +509,7 @@ impl Attribute {
 
     /// Drop the edit target's `colorSpace` opinion (C++
     /// `UsdAttribute::ClearColorSpace`).
-    pub fn clear_color_space(self) -> Result<Self, StageAuthoringError> {
+    pub fn clear_color_space(&self) -> Result<(), StageAuthoringError> {
         self.clear_metadata(sdf::FieldKey::ColorSpace.as_str())
     }
 
@@ -503,10 +539,10 @@ impl Attribute {
     /// `typeName`, `connectionPaths`, `variability`, `custom` — is refused as
     /// [`ReservedField`](StageAuthoringError::ReservedField): those setters
     /// validate what they write, and this call must not bypass them.
-    pub fn set_metadata(self, key: &'static str, value: impl Into<vt::Value>) -> Result<Self, StageAuthoringError> {
+    pub fn set_metadata(&self, key: &'static str, value: impl Into<vt::Value>) -> Result<(), StageAuthoringError> {
         authoring::check_reserved(sdf::SpecType::Attribute, key)?;
         let value = self.stage.metadata_to_spec(&self.path, key, value.into())?;
-        self.edit(|spec| {
+        authoring::author::<Self>(&self.stage, &self.path, |spec| {
             spec.set(key, value);
             Ok(())
         })
@@ -518,9 +554,9 @@ impl Attribute {
     /// Only the local opinion goes away; one on a weaker layer still composes.
     /// Erasing reaches only an attribute spec the layer already holds, so a
     /// property it says nothing about stays absent from it.
-    pub fn clear_metadata(self, key: &'static str) -> Result<Self, StageAuthoringError> {
+    pub fn clear_metadata(&self, key: &'static str) -> Result<(), StageAuthoringError> {
         authoring::check_reserved(sdf::SpecType::Attribute, key)?;
-        self.edit_existing(|spec| {
+        authoring::edit_existing::<Self>(&self.stage, &self.path, |spec| {
             spec.erase(key);
             Ok(())
         })
@@ -546,12 +582,11 @@ impl Attribute {
     ///
     /// `key` is `&'static str` for the same change-tracking reason as
     /// [`set_metadata`](Self::set_metadata).
-    pub fn update_metadata<F>(self, key: &'static str, f: F) -> Result<Self, StageAuthoringError>
+    pub fn update_metadata<F>(&self, key: &'static str, f: F) -> Result<(), StageAuthoringError>
     where
         F: FnOnce(Option<vt::Value>) -> Option<vt::Value>,
     {
-        authoring::update_metadata::<Self>(&self.stage, &self.path, key, f)?;
-        Ok(self)
+        authoring::update_metadata::<Self>(&self.stage, &self.path, key, f)
     }
 
     /// Author the attribute's `connectionPaths` — the `.connect` targets
@@ -565,32 +600,33 @@ impl Attribute {
     /// the mapping does not reach being
     /// [`OutsideEditTarget`](StageAuthoringError::OutsideEditTarget). This is
     /// the primitive every UsdShade input/output connection is built on.
-    pub fn set_connections(self, targets: impl IntoIterator<Item: sdf::IntoPath>) -> Result<Self, StageAuthoringError> {
+    /// Setting the connections it holds still reports it changed, as in C++.
+    pub fn set_connections(&self, targets: impl IntoIterator<Item: sdf::IntoPath>) -> Result<(), StageAuthoringError> {
         let targets = authoring::targets_for_authoring(&self.stage, &self.path, targets)?;
-        self.edit(|spec| Ok(spec.edit_connections().set(targets)?))
+        authoring::author::<Self>(&self.stage, &self.path, |spec| {
+            Ok(spec.edit_connections().clear_and_set(targets)?)
+        })
     }
 
     /// Author an explicit empty connection list on the edit target, which
     /// hides the connections weaker layers author (C++ `SetConnections({})`).
-    pub fn block_connections(self) -> Result<Self, StageAuthoringError> {
-        self.edit(|spec| Ok(spec.edit_connections().block()?))
+    pub fn block_connections(&self) -> Result<(), StageAuthoringError> {
+        authoring::author::<Self>(&self.stage, &self.path, |spec| Ok(spec.edit_connections().block()?))
     }
 
     /// Wire this attribute to a single `source` property, replacing any
     /// existing connections: [`set_connections`](Attribute::set_connections)
     /// over one source. It authors no source that is not defined, which C++
-    /// `UsdShadeInput` / `UsdShadeOutput::ConnectToSource` does. Chains after
-    /// [`create_attribute`](Prim::create_attribute) / a UsdShade
-    /// `create_input` / `create_output`, since the connection is authored on
-    /// this (the consuming) property's spec.
-    pub fn connect_to(self, source: &Attribute) -> Result<Self, StageAuthoringError> {
+    /// `UsdShadeInput` / `UsdShadeOutput::ConnectToSource` does. The
+    /// connection is authored on this (the consuming) property's spec.
+    pub fn connect_to(&self, source: &Attribute) -> Result<(), StageAuthoringError> {
         self.set_connections([source.path().clone()])
     }
 
     /// Put `target` at the back of the edit target's prepended list, where
     /// C++ `UsdAttribute::AddConnection` puts one unless told otherwise; see
     /// [`add_connection_at`](Self::add_connection_at).
-    pub fn add_connection(self, target: impl sdf::IntoPath) -> Result<Self, StageAuthoringError> {
+    pub fn add_connection(&self, target: impl sdf::IntoPath) -> Result<(), StageAuthoringError> {
         self.add_connection_at(target, ListPosition::default())
     }
 
@@ -598,12 +634,12 @@ impl Attribute {
     /// (C++ `UsdAttribute::AddConnection`); see [`ListPosition`]. The target
     /// is mapped as [`set_connections`](Self::set_connections) maps one.
     pub fn add_connection_at(
-        self,
+        &self,
         target: impl sdf::IntoPath,
         position: ListPosition,
-    ) -> Result<Self, StageAuthoringError> {
+    ) -> Result<(), StageAuthoringError> {
         let target = authoring::target_for_authoring(&self.stage, &self.path, target)?;
-        self.edit(move |spec| {
+        authoring::author::<Self>(&self.stage, &self.path, move |spec| {
             Ok(spec
                 .edit_connections()
                 .edit(|op| list_edit::insert(op, target, position))?)
@@ -631,8 +667,8 @@ impl Attribute {
     /// Clear all authored `connectionPaths` on the edit target (C++
     /// `UsdAttribute::ClearConnections`). A target holding no spec is left
     /// alone, and the layer records a change only when an opinion went away.
-    pub fn clear_connections(self) -> Result<Self, StageAuthoringError> {
-        self.edit_existing(|spec| {
+    pub fn clear_connections(&self) -> Result<(), StageAuthoringError> {
+        authoring::edit_existing::<Self>(&self.stage, &self.path, |spec| {
             spec.edit_connections().clear();
             Ok(())
         })
@@ -676,7 +712,10 @@ impl Attribute {
     }
 
     /// Composed `variability` for this attribute (spec 12.2.3: the weakest
-    /// authored opinion wins). Mirrors C++ `UsdAttribute::GetVariability`.
+    /// spec's). Mirrors C++ `UsdAttribute::GetVariability`. A spec that
+    /// stores no variability is `varying`, and one that stores a block is
+    /// passed over. `None` where no spec of the attribute exists and no
+    /// schema declares it.
     ///
     /// A schema that declares this attribute wins outright: variability is part
     /// of the declaration, so an authored opinion cannot make a `uniform`
@@ -685,9 +724,10 @@ impl Attribute {
         if let Some(declared) = self.declared_variability()? {
             return Ok(Some(declared));
         }
-        Ok(self
-            .stage
-            .field::<sdf::Variability>(&self.path, sdf::FieldKey::Variability)?)
+        let typed =
+            self.stage
+                .required_field(&self.path, sdf::FieldKey::Variability, pcp::RequiredRule::WeakestTyped)?;
+        Ok(super::decode_value::<_, pcp::QueryError>(typed)?)
     }
 
     /// The variability this attribute's schema declares, if a schema declares
@@ -696,29 +736,13 @@ impl Attribute {
     /// A schema that omits the field declares the default, so this is a
     /// property of the declaration existing — not of the field being authored.
     fn declared_variability(&self) -> Result<Option<sdf::Variability>, pcp::QueryError> {
-        let Some((info, name)) = self.declaring_property()? else {
+        let Some((info, name)) = authoring::declaring_schema(&self.stage, &self.path)? else {
             return Ok(None);
         };
         Ok(info
             .prim_definition()
             .property(&name)
             .map(|property| property.variability()))
-    }
-
-    /// `true` when this attribute is composed as `custom` (spec 12.2.4: true if
-    /// *any* opinion in the stack is true). Mirrors C++ `UsdProperty::IsCustom`;
-    /// an unauthored `custom` field resolves to `false`.
-    ///
-    /// A property a schema declares is never custom — that is what `custom`
-    /// means — so an authored `custom` opinion on one is ignored.
-    pub fn is_custom(&self) -> Result<bool> {
-        if self.declaring_property()?.is_some() {
-            return Ok(false);
-        }
-        Ok(self
-            .stage
-            .field::<bool>(&self.path, sdf::FieldKey::Custom)?
-            .unwrap_or(false))
     }
 
     /// `true` when an attribute is composed at this path — an authored spec,
@@ -928,7 +952,7 @@ impl Attribute {
     /// A value withheld at the queried time, such as a blocked sample, is no
     /// value at all: C++ `UsdAttribute::Get` fails there rather than reading
     /// the fallback.
-    fn finish_composition(&self, value: pcp::TimedValue) -> Result<Option<vt::Value>> {
+    pub(super) fn finish_composition(&self, value: pcp::TimedValue) -> Result<Option<vt::Value>> {
         let mut composing = match value {
             pcp::TimedValue::Value(value) => pcp::Composing::resumed(value),
             pcp::TimedValue::NoValue => return Ok(None),
@@ -994,15 +1018,6 @@ impl Attribute {
             .map(|property| property.spec_type()))
     }
 
-    /// The schema of the prim this attribute hangs off, with the attribute's
-    /// own name, but `None` unless a schema actually declares this property.
-    fn declaring_property(&self) -> Result<Option<(Arc<PrimTypeInfo>, tf::Token)>, pcp::QueryError> {
-        let Some((info, name)) = authoring::schema_definition(&self.stage, &self.path)? else {
-            return Ok(None);
-        };
-        Ok(info.prim_definition().has_property(&name).then_some((info, name)))
-    }
-
     /// `true` when a layer authors a value for this attribute, as a `default`,
     /// time samples or value clips (C++ `UsdAttribute::HasAuthoredValue`). A
     /// block is not a value, and neither is the schema fallback.
@@ -1029,6 +1044,39 @@ impl Attribute {
     /// [`resolve_info_at`](Self::resolve_info_at) to ask about a specific time.
     pub fn resolve_info(&self) -> Result<ResolveInfo> {
         self.build_resolve_info(pcp::ResolveMode::Proximal)
+    }
+
+    /// Whether a spline is the attribute's strongest value source (C++
+    /// `UsdAttribute::HasSpline`): no stronger site authors time samples, and
+    /// no stronger clip set sources the attribute.
+    pub fn has_spline(&self) -> Result<bool> {
+        Ok(self.resolve_info()?.source() == ResolveInfoSource::Spline)
+    }
+
+    /// The spline the attribute reads from, in stage time, where a spline is
+    /// its strongest value source (C++ `UsdAttribute::GetSpline`).
+    pub fn spline(&self) -> Result<Option<ts::Spline>> {
+        let info = self.resolve_info()?;
+        let Some(site) = info.spec_site().filter(|_| info.source() == ResolveInfoSource::Spline) else {
+            return Ok(None);
+        };
+        // TODO(perf): the resolve walk read this spline to name it the
+        // source, and a crate layer decodes it again here. The walk's
+        // resolution could carry the spline it found.
+        let layer = site.layer.try_borrow()?;
+        let Some(field) = layer.data().try_field(&site.path, sdf::FieldKey::Spline.as_str())? else {
+            return Ok(None);
+        };
+        let Some(mut spline) = field.into_owned().try_as_spline() else {
+            return Ok(None);
+        };
+        // Authored in its layer's time and read in the stage's. An offset
+        // that cannot retime the spline is an error here, where a field read
+        // would hand the spline back as its layer holds it.
+        if !site.offset.is_identity() {
+            spline.retime(site.offset.offset, site.offset.scale)?;
+        }
+        Ok(Some(spline))
     }
 
     /// Where the value at `time` comes from, without producing it.
@@ -1164,9 +1212,10 @@ impl Attribute {
         T::Error: Into<crate::Error>,
     {
         // `typeName`, `variability` and `custom` each resolve by their own rule
-        // rather than plain strongest-opinion composition, and reading them
-        // generically has to give the same answer as the accessor that owns the
-        // rule (C++ `_GetSpecialPropMetadataImpl`).
+        // (C++ `_GetSpecialPropMetadataImpl`).
+        if key == sdf::FieldKey::Custom.as_str() {
+            return Ok(authoring::custom(&self.stage, &self.path)?.and_then(|custom| T::try_from(custom).ok()));
+        }
         if let Some(special) = self.special_metadata(key)? {
             return Ok(T::try_from(special).ok());
         }
@@ -1180,10 +1229,15 @@ impl Attribute {
             return Ok(self.declared_type_token()?.map(vt::Value::Token));
         }
         if key == sdf::FieldKey::Variability.as_str() {
-            return Ok(self.variability()?.map(vt::Value::Variability));
-        }
-        if key == sdf::FieldKey::Custom.as_str() {
-            return Ok(Some(vt::Value::Bool(self.is_custom()?)));
+            // The weakest spec's value as it stores it, a block included (C++
+            // `_GetAttrVariabilityImpl`), unless a schema declares it.
+            if let Some(declared) = self.declared_variability()? {
+                return Ok(Some(vt::Value::Variability(declared)));
+            }
+            let rule = pcp::RequiredRule::of(sdf::FieldKey::Variability, sdf::SpecType::Attribute);
+            return Ok(self
+                .stage
+                .required_field(&self.path, sdf::FieldKey::Variability, rule)?);
         }
         Ok(None)
     }
@@ -1283,7 +1337,7 @@ impl Attribute {
     pub fn bracketing_time_samples(&self, time: impl Into<super::TimeCode>) -> Result<Option<(f64, f64)>> {
         let time = time.into();
         let times = self.time_sample_times()?;
-        Ok(interp::bracketing_time_samples(&times, time.value()))
+        Ok(sdf::bracketing_time_samples(&times, time.value()))
     }
 
     /// `true` when the value may change over time, the fast check behind
@@ -1325,35 +1379,6 @@ impl Attribute {
     pub fn property_stack_at(&self, time: TimeCode) -> Result<Vec<SpecSite>> {
         self.stage.property_stack(&self.path, Some(time.value()))
     }
-
-    /// Borrow the attribute spec at `self.path` on the edit target's layer,
-    /// apply `f`, and return `self` for chaining. The layer records whatever
-    /// fields `f` writes.
-    ///
-    /// When the edit target has no spec, one is stamped first from the
-    /// declaration composition finds — the schema's, else the strongest
-    /// authored spec's (C++ `UsdStage::_CreatePropertySpecForEditing`) — so a
-    /// property that reads back a fallback can also be authored. Returns
-    /// `InvalidPath` when nothing declares the attribute at all.
-    fn edit<F>(self, f: F) -> Result<Self, StageAuthoringError>
-    where
-        F: FnOnce(&mut sdf::AttributeSpecMut<'_>) -> Result<(), StageAuthoringError>,
-    {
-        authoring::author::<Self>(&self.stage, &self.path, f)?;
-        Ok(self)
-    }
-
-    /// Runs `f` on this attribute's spec at the edit target's layer when the
-    /// layer holds one, and does nothing when it holds none: the path every
-    /// clear takes, so removing an opinion never stamps a spec to remove it
-    /// from. A relationship at the path is an error.
-    fn edit_existing<F>(self, f: F) -> Result<Self, StageAuthoringError>
-    where
-        F: FnOnce(&mut sdf::AttributeSpecMut<'_>) -> Result<(), StageAuthoringError>,
-    {
-        authoring::edit_existing::<Self>(&self.stage, &self.path, f)?;
-        Ok(self)
-    }
 }
 
 /// The read phase of a value write ([`Attribute::set_at`],
@@ -1373,6 +1398,63 @@ pub(super) struct AttributeAuthoringPlan {
 }
 
 impl AttributeAuthoringPlan {
+    /// Authors the plan at `path` on the edit target: `write` sets the value
+    /// on the spec path it is handed. A spec the target lacks is stamped
+    /// first in a transaction of its own (C++
+    /// `UsdStage::_CreatePropertySpecForEditing`, which commits the new spec
+    /// before the value is set), so an observer hears the attribute appear,
+    /// then its value change. The two transactions are one undo step
+    /// ([`Stage::grouped`]), and both author on the target as the call
+    /// began ([`Stage::pin_target`]).
+    fn author<F>(self, stage: &Stage, path: &sdf::Path, write: F) -> Result<(), StageAuthoringError>
+    where
+        F: FnOnce(Self, &mut sdf::LayerEdit<'_>, sdf::Path) -> Result<(), StageAuthoringError>,
+    {
+        if self.ensure == authoring::EnsurePlan::Existing {
+            return stage
+                .with_target_layer_at(path, |layer, spec_path| write(self, layer, spec_path))
+                .map(|_| ());
+        }
+        let pin = stage.pin_target(path)?;
+        stage.grouped(|group| {
+            let stamped = self.stamp(stage, &pin, group)?;
+            let written = stage.with_pinned_layer(&pin, group, |layer, spec_path| write(self, layer, spec_path));
+            // A write that fails takes the stamp back with it.
+            if written.is_err() {
+                stage.unstamp(&pin, group, |layer| stamped.take_back(layer));
+            }
+            written.map(|_| ())
+        })
+    }
+
+    /// Stamps the spec the plan declares on `pin`, ahead of the value write
+    /// ([`author`](Self::author)), and returns what it created
+    /// ([`Stamped`]). The write's own transaction applies the plan again and
+    /// finds the spec in place. It checks the stage again first, and can be
+    /// refused once the stamp has landed ([`Stage::unstamp`] then takes the
+    /// stamp back).
+    fn stamp(&self, stage: &Stage, pin: &Pin, group: u64) -> Result<Stamped, StageAuthoringError> {
+        let mut stamped = None;
+        stage.with_pinned_layer(pin, group, |layer, spec_path| {
+            let missing = missing_prims(layer.data(), &spec_path);
+            authoring::apply_plan(layer.data_mut(), &spec_path, sdf::SpecType::Attribute, &self.ensure)?;
+            let data = layer.data();
+            let prims = missing
+                .into_iter()
+                .map(|prim| {
+                    let fields = own_fields(data, &prim);
+                    (prim, fields)
+                })
+                .collect();
+            stamped = Some(Stamped {
+                property: spec_path,
+                prims,
+            });
+            Ok(())
+        })?;
+        Ok(stamped.expect("a stamp that committed ran its closure"))
+    }
+
     /// The write phase, inside the transaction: apply the spec plan, read the
     /// edit-target spec's own declaration fallibly (a missing `typeName` is
     /// rejected, never repaired), and unless the value is a block require it
@@ -1408,6 +1490,7 @@ impl AttributeAuthoringPlan {
         if self.clear {
             spec.clear_default();
             spec.erase(sdf::FieldKey::TimeSamples.as_str());
+            spec.clear_spline();
         }
         let mut samples = Vec::new();
         for (value, time) in self.values {
@@ -1424,11 +1507,25 @@ impl AttributeAuthoringPlan {
 
     /// The block, once [`prepare`](Self::prepare) has the spec: the
     /// `timeSamples` field erased whole, without decoding the samples it
-    /// discards, and `default` made a value block.
+    /// discards, the spline erased, and `default` made a value block.
     pub(super) fn block(self, data: &mut dyn sdf::AbstractData, path: &sdf::Path) -> Result<(), StageAuthoringError> {
         let mut spec = self.prepare(data, path)?;
         spec.erase(sdf::FieldKey::TimeSamples.as_str());
+        spec.clear_spline();
         spec.set_default_raw(vt::Value::ValueBlock);
+        Ok(())
+    }
+
+    /// The spline, already checked and mapped for the edit target, set once
+    /// [`prepare`](Self::prepare) has the spec.
+    fn set_spline(
+        self,
+        data: &mut dyn sdf::AbstractData,
+        path: &sdf::Path,
+        spline: vt::Value,
+    ) -> Result<(), StageAuthoringError> {
+        let mut spec = self.prepare(data, path)?;
+        spec.set(sdf::FieldKey::Spline.as_str(), spline);
         Ok(())
     }
 }
@@ -1439,8 +1536,9 @@ impl AttributeAuthoringPlan {
 /// walk down the composition graph — on every call. When the same attribute is
 /// sampled at many time codes (motion blur, baking, a playback scrub), an
 /// `AttributeQuery` resolves that source once and replays it, so each
-/// [`get_at`](AttributeQuery::get_at) is just an interpolation rather than a
-/// fresh composition.
+/// [`get_at`](AttributeQuery::get_at) reads the samples around its time from
+/// the layer that source names and interpolates them, with no fresh
+/// composition.
 ///
 /// The cached source is stamped with the composed prim it was resolved from: a
 /// timed [`get_at`](AttributeQuery::get_at) reuses it until an edit moves that
@@ -1487,6 +1585,69 @@ impl CachedSource {
     fn is_current(&self, stage: &Stage) -> bool {
         let (revision, population) = stage.value_stamp(&self.prim);
         revision == Some(self.revision) && self.redirect_epoch.is_none_or(|epoch| epoch == population)
+    }
+}
+
+/// What a stamp ([`AttributeAuthoringPlan::stamp`]) created on its layer:
+/// the property spec, and the prim specs on its chain the layer lacked,
+/// innermost first, each with the fields it held once stamped.
+struct Stamped {
+    property: sdf::Path,
+    prims: Vec<(sdf::Path, Vec<String>)>,
+}
+
+impl Stamped {
+    /// Removes what the stamp created from `layer`: the property spec, then
+    /// each prim spec it created, innermost first, while one holds nothing
+    /// a later edit gave it, no child and no field it lacked once stamped.
+    /// Returns whether it took the stamp back whole.
+    fn take_back(&self, layer: &mut sdf::LayerEdit<'_>) -> Result<bool, StageAuthoringError> {
+        layer.remove_spec(&self.property)?;
+        for (prim, fields) in &self.prims {
+            let data = layer.data();
+            let children = [sdf::ChildrenKey::PrimChildren, sdf::ChildrenKey::PropertyChildren];
+            let parent = children.iter().any(|key| has_children(data, prim, key.as_str()));
+            if parent || own_fields(data, prim) != *fields {
+                return Ok(false);
+            }
+            layer.remove_spec(prim)?;
+        }
+        Ok(true)
+    }
+}
+
+/// The prim specs on the chain of the property `path` that `data` lacks,
+/// innermost first: the ones stamping the property creates
+/// (`sdf::AttributeSpec::new` making sure of the whole chain).
+fn missing_prims(data: &dyn sdf::AbstractData, path: &sdf::Path) -> Vec<sdf::Path> {
+    let mut missing = Vec::new();
+    let mut parent = path.parent();
+    while let Some(prim) = parent.filter(|prim| !prim.is_abs_root() && !data.has_spec(prim)) {
+        parent = prim.parent();
+        missing.push(prim);
+    }
+    missing
+}
+
+/// The fields of the spec at `path` other than its child lists, sorted.
+fn own_fields(data: &dyn sdf::AbstractData, path: &sdf::Path) -> Vec<String> {
+    let children = [sdf::ChildrenKey::PrimChildren, sdf::ChildrenKey::PropertyChildren];
+    let mut fields: Vec<String> = data
+        .list_fields(path)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|field| children.iter().all(|key| field != key.as_str()))
+        .collect();
+    fields.sort();
+    fields
+}
+
+/// Whether the spec at `path` lists any child under the child-list field
+/// `key`.
+fn has_children(data: &dyn sdf::AbstractData, path: &sdf::Path, key: &str) -> bool {
+    match data.try_field(path, key) {
+        Ok(Some(value)) => !matches!(&*value, crate::vt::Value::TokenVec(names) if names.is_empty()),
+        _ => false,
     }
 }
 
@@ -1540,6 +1701,11 @@ impl AttributeQuery {
     /// A timed read reuses the cached value source; the default read delegates
     /// to the attribute, since a `default` opinion is resolved from a separate
     /// field. Both are typed as [`Attribute::get_at`] is.
+    ///
+    /// A timed read of sampled values reads them from their layer, so from
+    /// inside a [`LayerHandle::edit`](sdf::LayerHandle::edit) closure on one of
+    /// the stage's layers it fails with [`sdf::LayerError::Busy`], as
+    /// [`Attribute::get_at`] does.
     pub fn get_at<T>(&self, time: impl Into<Option<TimeCode>>) -> Result<Option<T>>
     where
         T: vt::FromValue,
@@ -1618,31 +1784,39 @@ impl AttributeQuery {
     /// it when the stamp it was resolved under no longer holds.
     fn value_at(&self, time: f64) -> Result<pcp::TimedValue> {
         let stage = self.attr.stage();
-        // Settle before the memo is borrowed, not while: draining commits queued
-        // edits and fires the stage sinks, and a sink that reads this very query
-        // would find the memo already borrowed.
-        stage.settle()?;
+        // A second pass evaluates the source the first one memoized, once the
+        // stage has settled whatever resolving it queued.
+        for _ in 0..2 {
+            // Settle before the memo is borrowed, not while: draining commits
+            // queued edits and fires the stage sinks, and a sink that reads this
+            // very query would find the memo already borrowed.
+            stage.settle()?;
 
-        // Reuse a cached source whose stamp still stands.
-        if let Some(cached) = self.cached.borrow().as_ref()
-            && cached.is_current(stage)
-        {
-            return self.evaluate(&cached.source, time);
-        }
+            // Reuse a cached source whose stamp still stands. A sampled source
+            // names the layer its samples are read from, and the stamp is what
+            // vouches for that layer.
+            if let Some(cached) = self.cached.borrow().as_ref()
+                && cached.is_current(stage)
+            {
+                return self.evaluate(&cached.source, time);
+            }
 
-        // Miss: resolve the source once and evaluate it. An empty source is as
-        // final as any other — a query on a `/__Prototype_N` path completes
-        // stage population before it is answered
-        // (`Stage::resolve_prototype_path`), so nothing composes into that
-        // namespace afterwards without an edit.
-        let resolved = stage.resolve_value_source(self.attr.path())?;
-        let value = self.evaluate(&resolved.source, time)?;
-        // The stamp travels with the source out of the resolving borrow, so an
-        // edit a sink authored while the pending queue drained cannot slip
-        // between the answer and the token guarding it. Without a stamp — no
-        // index is cached at the answering prim, so nothing can say when the
-        // answer expires — the source is used once and not memoized.
-        if let Some(revision) = resolved.revision {
+            // Miss: resolve the source once. An empty source is as final as any
+            // other — a query on a `/__Prototype_N` path completes stage
+            // population before it is answered
+            // (`Stage::resolve_prototype_path`), so nothing composes into that
+            // namespace afterwards without an edit.
+            let resolved = stage.resolve_value_source(self.attr.path())?;
+            // The stamp travels with the source out of the resolving borrow, so
+            // an edit a sink authored while the pending queue drained cannot
+            // slip between the answer and the token guarding it. Without a
+            // stamp — no index is cached at the answering prim, so nothing can
+            // say when the answer expires — the source is used once and not
+            // memoized; a sampled one whose layer has gone by then reads no
+            // value.
+            let Some(revision) = resolved.revision else {
+                return self.evaluate(&resolved.source, time);
+            };
             self.cached.replace(Some(CachedSource {
                 prim: resolved.prim,
                 revision,
@@ -1650,7 +1824,9 @@ impl AttributeQuery {
                 source: resolved.source,
             }));
         }
-        Ok(value)
+        // The stamp moved under both passes, so the value is resolved for this
+        // one time and the memo is left for the next read to judge.
+        self.evaluate(&AttributeValueSource::PerTime, time)
     }
 
     /// Evaluates an already-resolved value source at stage `time`.
@@ -1661,19 +1837,28 @@ impl AttributeQuery {
                 Some(value) => pcp::TimedValue::Value(value.clone()),
                 None => pcp::TimedValue::Fallback,
             }),
-            AttributeValueSource::TimeSamples { samples, offset, site } => {
+            AttributeValueSource::TimeSamples {
+                layer,
+                path,
+                offset,
+                site,
+            } => {
+                let interp = stage.interpolation();
+                // The layers are read as the stamp check left them: the view
+                // loads nothing, so no opinion can change between that check
+                // and this read.
+                let view = stage.layer_view()?;
+                let sampled = AttributeValueSource::sample_at(&view, *layer, path, *offset, time, &interp)?;
+                drop(view);
                 // The map answers even where its sample is blocked, so a missing
                 // value is withheld, not unauthored.
-                let Some(value) = offset.sample_in_stage_time(samples, time, |map, layer_time| {
-                    interp::evaluate(map, layer_time, stage.interpolation())
-                }) else {
+                let Some(value) = sampled else {
                     return Ok(pcp::TimedValue::NoValue);
                 };
                 // Only the interpolated result is anchored and evaluated, not
-                // the held map: resolving every sample here would report a
-                // malformed expression authored at a time this read never
-                // selected. A non-asset value skips the cache borrow entirely,
-                // which is what keeps an ordinary animated read off this path.
+                // the map it came from: resolving every sample here would
+                // report a malformed expression authored at a time this read
+                // never selected. A non-asset value is returned as read.
                 if !value.is_asset_valued() {
                     return Ok(pcp::TimedValue::Value(value));
                 }
@@ -1684,6 +1869,12 @@ impl AttributeQuery {
                 })?;
                 Ok(pcp::TimedValue::Value(resolved))
             }
+            // A spline answers at every time, so one with no value at this
+            // time withholds it.
+            AttributeValueSource::Spline { spline, offset } => Ok(match pcp::spline_value_at(spline, *offset, time) {
+                Some(value) => pcp::TimedValue::Value(value),
+                None => pcp::TimedValue::NoValue,
+            }),
             AttributeValueSource::PerTime => stage.resolve_at(self.attr.path(), Some(time), pcp::ValueRead::default()),
         }
     }
@@ -1698,6 +1889,7 @@ fn source_of(kind: pcp::ResolveSourceKind) -> ResolveInfoSource {
     match kind {
         pcp::ResolveSourceKind::Default => ResolveInfoSource::Default,
         pcp::ResolveSourceKind::TimeSamples => ResolveInfoSource::TimeSamples,
+        pcp::ResolveSourceKind::Spline => ResolveInfoSource::Spline,
         pcp::ResolveSourceKind::ValueClips => ResolveInfoSource::ValueClips,
         pcp::ResolveSourceKind::None => ResolveInfoSource::None,
     }
@@ -1768,6 +1960,7 @@ mod tests {
     use std::path::Path as FsPath;
     use std::rc::Rc;
 
+    use crate::usd::authoring;
     use crate::usd::{
         Attribute, AttributeQuery, CommittedChange, EditTarget, EditTargetArc, ExpansionRule, ListPosition,
         ResolveInfoSource, Stage, StageAuthoringError, TimeCode, TypeConflict,
@@ -1790,15 +1983,14 @@ mod tests {
     #[test]
     fn unioned_time_samples() -> Result<()> {
         let stage = stage()?;
-        let a = stage
-            .create_attribute("/P.a", "double")?
-            .set_at(1.0_f64, TimeCode::new(0.0))?
-            .set_at(2.0_f64, TimeCode::new(10.0))?;
-        let b = stage
-            .create_attribute("/P.b", "double")?
-            .set_at(3.0_f64, TimeCode::new(5.0))?
-            .set_at(4.0_f64, TimeCode::new(10.0))?;
-        let unsampled = stage.create_attribute("/P.c", "double")?.set(5.0_f64)?;
+        let a = stage.create_attribute("/P.a", "double")?;
+        a.set_at(1.0_f64, TimeCode::new(0.0))?;
+        a.set_at(2.0_f64, TimeCode::new(10.0))?;
+        let b = stage.create_attribute("/P.b", "double")?;
+        b.set_at(3.0_f64, TimeCode::new(5.0))?;
+        b.set_at(4.0_f64, TimeCode::new(10.0))?;
+        let unsampled = stage.create_attribute("/P.c", "double")?;
+        unsampled.set(5.0_f64)?;
 
         let attributes = [b, unsampled, a];
         assert_eq!(Attribute::unioned_time_samples(&attributes)?, vec![0.0, 5.0, 10.0]);
@@ -1954,11 +2146,10 @@ mod tests {
     fn blocked_sample_no_fallback() -> Result<()> {
         let stage = schema_stage()?;
         stage.define_prim("/Sun")?.set_type_name("DistantLight")?;
-        stage
-            .create_attribute("/Sun.inputs:intensity", "float")?
-            .set_at(2.0_f32, TimeCode::new(1.0))?
-            .set_at(vt::Value::ValueBlock, TimeCode::new(2.0))?
-            .set_at(4.0_f32, TimeCode::new(3.0))?;
+        let attr = stage.create_attribute("/Sun.inputs:intensity", "float")?;
+        attr.set_at(2.0_f32, TimeCode::new(1.0))?;
+        attr.set_at(vt::Value::ValueBlock, TimeCode::new(2.0))?;
+        attr.set_at(4.0_f32, TimeCode::new(3.0))?;
 
         let intensity = stage.attribute("/Sun.inputs:intensity")?;
         let query = AttributeQuery::new(&intensity);
@@ -2049,9 +2240,9 @@ class Swatch "Swatch"
         assert!(!plain.has_color_space()?);
         assert_eq!(plain.color_space()?, None);
 
-        let tint = tint.set_color_space("lin_ap1_scene")?;
+        tint.set_color_space("lin_ap1_scene")?;
         assert_eq!(tint.color_space()?, Some(tf::Token::new("lin_ap1_scene")));
-        let tint = tint.clear_color_space()?;
+        tint.clear_color_space()?;
         assert_eq!(tint.color_space()?, Some(tf::Token::new("srgb_rec709_scene")));
         Ok(())
     }
@@ -2097,7 +2288,7 @@ class Marker "Marker"
         let stage = expression_stage()?;
         stage.define_prim("/M")?.set_type_name("Marker")?;
         let mask = stage.attribute("/M.mask")?;
-        mask.clone().set(sdf::PathExpression::parse("/a// %_"))?;
+        mask.set(sdf::PathExpression::parse("/a// %_"))?;
 
         assert_eq!(
             mask.get::<sdf::PathExpression>()?,
@@ -2139,7 +2330,7 @@ class Marker "Marker"
         let stage = expression_stage()?;
         stage.define_prim("/M")?.set_type_name("Marker")?;
         let mask = stage.attribute("/M.mask")?;
-        mask.clone().set(sdf::PathExpression::parse("/a//"))?;
+        mask.set(sdf::PathExpression::parse("/a//"))?;
 
         assert_eq!(
             mask.get::<sdf::PathExpression>()?,
@@ -2196,7 +2387,7 @@ class Marker "Marker"
         let angle = stage.attribute("/Sun.inputs:angle")?;
         assert_eq!(angle.variability()?, Some(sdf::Variability::Varying));
 
-        angle.clone().set_variability(sdf::Variability::Uniform)?;
+        angle.set_variability(sdf::Variability::Uniform)?;
         assert_eq!(
             stage.attribute("/Sun.inputs:angle")?.variability()?,
             Some(sdf::Variability::Varying)
@@ -2283,10 +2474,9 @@ class Marker "Marker"
     fn time_samples_count_as_authored() -> Result<()> {
         let stage = schema_stage()?;
         stage.define_prim("/Sun")?.set_type_name("DistantLight")?;
-        stage
-            .create_attribute("/Sun.inputs:intensity", "float")?
-            .set_at(100.0_f32, TimeCode::new(0.0))?
-            .set_at(200.0_f32, TimeCode::new(10.0))?;
+        let attr = stage.create_attribute("/Sun.inputs:intensity", "float")?;
+        attr.set_at(100.0_f32, TimeCode::new(0.0))?;
+        attr.set_at(200.0_f32, TimeCode::new(10.0))?;
 
         // The only authored opinion is time samples, and it is what `get_at`
         // resolves, so the source is that rather than the schema fallback.
@@ -2323,8 +2513,8 @@ class Marker "Marker"
         stage.define_prim("/Sun")?.set_type_name("DistantLight")?;
         stage.create_attribute("/Sun.collection:lightLink:expansionRule", "double")?;
 
-        // Reading these generically has to give what the accessor that owns the
-        // rule gives, not the raw composed opinion.
+        // Reading these generically on a declared attribute gives what the
+        // accessor that owns the rule gives, not the raw composed opinion.
         let rule = stage.attribute("/Sun.collection:lightLink:expansionRule")?;
         assert_eq!(
             rule.metadata::<sdf::Variability>(sdf::FieldKey::Variability.as_str())?,
@@ -2416,11 +2606,10 @@ class Marker "Marker"
     }
 
     #[test]
-    fn attribute_chain() -> Result<()> {
+    fn attribute_builder_value() -> Result<()> {
         let stage = stage()?;
         let radius = stage
-            .define_prim("/Sphere")?
-            .set_type_name("Sphere")?
+            .define_typed_prim("/Sphere", "Sphere")?
             .attribute_builder("radius", "double")
             .variability(sdf::Variability::Uniform)
             .set(vt::Value::Double(1.5))
@@ -2440,7 +2629,7 @@ class Marker "Marker"
     #[test]
     fn attribute_variability_custom() -> Result<()> {
         let stage = stage()?;
-        let prim = stage.define_prim("/A")?.set_type_name("Xform")?;
+        let prim = stage.define_typed_prim("/A", "Xform")?;
         let uniform = prim
             .attribute_builder("u", "double")
             .variability(sdf::Variability::Uniform)
@@ -2458,11 +2647,10 @@ class Marker "Marker"
     fn attribute_time_samples() -> Result<()> {
         let stage = stage()?;
         let attr = stage
-            .define_prim("/A")?
-            .set_type_name("Xform")?
-            .create_attribute("x", "double")?
-            .set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?
-            .set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
+            .define_typed_prim("/A", "Xform")?
+            .create_attribute("x", "double")?;
+        attr.set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?;
+        attr.set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
         // Linear interpolation default → halfway = 2.0.
         assert_eq!(attr.get_at(TimeCode::new(5.0))?, Some(vt::Value::Double(2.0)));
         let samples = attr.time_samples()?.expect("samples");
@@ -2475,11 +2663,10 @@ class Marker "Marker"
     fn time_sample_queries() -> Result<()> {
         let stage = stage()?;
         let attr = stage
-            .define_prim("/A")?
-            .set_type_name("Xform")?
-            .create_attribute("x", "double")?
-            .set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?
-            .set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
+            .define_typed_prim("/A", "Xform")?
+            .create_attribute("x", "double")?;
+        attr.set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?;
+        attr.set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
 
         assert_eq!(attr.num_time_samples()?, 2);
         assert_eq!(attr.time_sample_times()?, vec![0.0, 10.0]);
@@ -2508,12 +2695,11 @@ class Marker "Marker"
     fn time_sample_times_parity() -> Result<()> {
         let stage = stage()?;
         let attr = stage
-            .define_prim("/A")?
-            .set_type_name("Xform")?
-            .create_attribute("x", "double")?
-            .set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?
-            .set_at(vt::Value::Double(2.0), TimeCode::new(5.0))?
-            .set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
+            .define_typed_prim("/A", "Xform")?
+            .create_attribute("x", "double")?;
+        attr.set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?;
+        attr.set_at(vt::Value::Double(2.0), TimeCode::new(5.0))?;
+        attr.set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
 
         let map = attr.time_samples()?.expect("samples");
         let keys: Vec<f64> = map.iter().map(|(t, _)| *t).collect();
@@ -2528,11 +2714,10 @@ class Marker "Marker"
     fn time_sample_times_blocked() -> Result<()> {
         let stage = stage()?;
         let attr = stage
-            .define_prim("/A")?
-            .set_type_name("Xform")?
-            .create_attribute("x", "double")?
-            .set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?
-            .set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
+            .define_typed_prim("/A", "Xform")?
+            .create_attribute("x", "double")?;
+        attr.set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?;
+        attr.set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
         root_edit(&stage, |e| {
             e.attribute_mut(attr.path())?
                 .expect("the attribute spec is on the root layer")
@@ -2550,11 +2735,10 @@ class Marker "Marker"
     fn attribute_block() -> Result<()> {
         let stage = stage()?;
         let attr = stage
-            .define_prim("/A")?
-            .set_type_name("Xform")?
-            .create_attribute("x", "double")?
-            .set(vt::Value::Double(1.0))?
-            .block()?;
+            .define_typed_prim("/A", "Xform")?
+            .create_attribute("x", "double")?;
+        attr.set(vt::Value::Double(1.0))?;
+        attr.block()?;
         // ValueBlock resolves to None through the default and time-sample paths.
         assert_eq!(attr.get::<vt::Value>()?, None);
         assert_eq!(attr.get_at::<vt::Value>(TimeCode::new(0.0))?, None);
@@ -2568,12 +2752,11 @@ class Marker "Marker"
     fn attribute_block_clears_time_samples() -> Result<()> {
         let stage = stage()?;
         let attr = stage
-            .define_prim("/A")?
-            .set_type_name("Xform")?
-            .create_attribute("x", "double")?
-            .set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?
-            .set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?
-            .block()?;
+            .define_typed_prim("/A", "Xform")?
+            .create_attribute("x", "double")?;
+        attr.set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?;
+        attr.set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
+        attr.block()?;
         assert_eq!(attr.get_at::<vt::Value>(TimeCode::new(0.0))?, None);
         assert_eq!(attr.get_at::<vt::Value>(TimeCode::new(5.0))?, None);
         assert_eq!(attr.get_at::<vt::Value>(TimeCode::new(10.0))?, None);
@@ -2583,18 +2766,16 @@ class Marker "Marker"
     #[test]
     fn attribute_connections() -> Result<()> {
         let stage = stage()?;
-        let mat = stage.define_prim("/Mat")?.set_type_name("Material")?;
+        let mat = stage.define_typed_prim("/Mat", "Material")?;
         mat.create_attribute("inputs:diffuseColor", "color3f")?;
         let tex_out = stage
-            .define_prim("/Mat/Tex")?
-            .set_type_name("Shader")?
+            .define_typed_prim("/Mat/Tex", "Shader")?
             .create_attribute("outputs:rgb", "color3f")?;
 
         let input = stage
-            .define_prim("/Mat/Surface")?
-            .set_type_name("Shader")?
-            .create_attribute("inputs:diffuseColor", "color3f")?
-            .set_connections([tex_out.path().clone()])?;
+            .define_typed_prim("/Mat/Surface", "Shader")?
+            .create_attribute("inputs:diffuseColor", "color3f")?;
+        input.set_connections([tex_out.path().clone()])?;
 
         let conns = input.connections()?;
         assert_eq!(conns, vec![tex_out.path().clone()]);
@@ -2602,14 +2783,14 @@ class Marker "Marker"
 
         // Re-authoring replaces, doesn't append.
         let iface = sdf::Path::new("/Mat.inputs:diffuseColor")?;
-        let input = input.set_connections([iface.clone()])?;
+        input.set_connections([iface.clone()])?;
         assert_eq!(input.connections()?, vec![iface.clone()]);
 
         // On an explicit op, add_connection joins the explicit list at its
         // back; one held already stays where it is.
-        let input = input.add_connection(tex_out.path().clone())?;
+        input.add_connection(tex_out.path().clone())?;
         assert_eq!(input.connections()?, vec![iface.clone(), tex_out.path().clone()]);
-        let input = input.add_connection(tex_out.path().clone())?;
+        input.add_connection(tex_out.path().clone())?;
         assert_eq!(input.connections()?.len(), 2);
 
         // remove_connection.
@@ -2618,7 +2799,7 @@ class Marker "Marker"
         assert!(!input.remove_connection(&iface)?);
 
         // clear_connections.
-        let input = input.clear_connections()?;
+        input.clear_connections()?;
         assert!(!input.has_authored_connections()?);
         assert!(input.connections()?.is_empty());
         Ok(())
@@ -2632,10 +2813,9 @@ class Marker "Marker"
         // the flattened list is empty.
         let stage = stage()?;
         let attr = stage
-            .define_prim("/Surface")?
-            .set_type_name("Shader")?
-            .create_attribute("inputs:diffuseColor", "color3f")?
-            .block_connections()?;
+            .define_typed_prim("/Surface", "Shader")?
+            .create_attribute("inputs:diffuseColor", "color3f")?;
+        attr.block_connections()?;
         assert!(attr.has_authored_connections()?);
         assert!(attr.connections()?.is_empty());
         Ok(())
@@ -2650,10 +2830,9 @@ class Marker "Marker"
         let stage = stage()?;
         let target = sdf::Path::new("/Tex.outputs:rgb")?;
         let attr = stage
-            .define_prim("/Surface")?
-            .set_type_name("Shader")?
-            .create_attribute("inputs:diffuseColor", "color3f")?
-            .add_connection(target.clone())?;
+            .define_typed_prim("/Surface", "Shader")?
+            .create_attribute("inputs:diffuseColor", "color3f")?;
+        attr.add_connection(target.clone())?;
 
         let op = stage
             .root_layer()
@@ -2676,10 +2855,9 @@ class Marker "Marker"
         let stage = stage()?;
         let target = sdf::Path::new("/Tex.outputs:rgb")?;
         let attr = stage
-            .define_prim("/Surface")?
-            .set_type_name("Shader")?
-            .create_attribute("inputs:diffuseColor", "color3f")?
-            .add_connection_at(target.clone(), ListPosition::BackOfAppend)?;
+            .define_typed_prim("/Surface", "Shader")?
+            .create_attribute("inputs:diffuseColor", "color3f")?;
+        attr.add_connection_at(target.clone(), ListPosition::BackOfAppend)?;
 
         let op = stage
             .root_layer()
@@ -2701,11 +2879,10 @@ class Marker "Marker"
         let a = sdf::Path::new("/A.outputs:out")?;
         let b = sdf::Path::new("/B.outputs:out")?;
         let attr = stage
-            .define_prim("/Surface")?
-            .set_type_name("Shader")?
-            .create_attribute("inputs:diffuseColor", "color3f")?
-            .set_connections([a.clone()])?
-            .add_connection_at(b.clone(), ListPosition::FrontOfPrepend)?;
+            .define_typed_prim("/Surface", "Shader")?
+            .create_attribute("inputs:diffuseColor", "color3f")?;
+        attr.set_connections([a.clone()])?;
+        attr.add_connection_at(b.clone(), ListPosition::FrontOfPrepend)?;
 
         let op = stage
             .root_layer()
@@ -2724,11 +2901,10 @@ class Marker "Marker"
     fn query_matches_get_at() -> Result<()> {
         let stage = stage()?;
         let attr = stage
-            .define_prim("/A")?
-            .set_type_name("Xform")?
-            .create_attribute("x", "double")?
-            .set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?
-            .set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
+            .define_typed_prim("/A", "Xform")?
+            .create_attribute("x", "double")?;
+        attr.set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?;
+        attr.set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
         let q = attr.query();
         for t in [-5.0, 0.0, 5.0, 10.0, 100.0] {
             assert_eq!(q.get_at::<vt::Value>(TimeCode::new(t))?, attr.get_at(TimeCode::new(t))?);
@@ -2743,10 +2919,9 @@ class Marker "Marker"
     fn query_static_default() -> Result<()> {
         let stage = stage()?;
         let attr = stage
-            .define_prim("/A")?
-            .set_type_name("Xform")?
-            .create_attribute("x", "double")?
-            .set(vt::Value::Double(7.0))?;
+            .define_typed_prim("/A", "Xform")?
+            .create_attribute("x", "double")?;
+        attr.set(vt::Value::Double(7.0))?;
         let q = attr.query();
         assert_eq!(q.get::<f64>()?, Some(7.0));
         assert_eq!(q.get_at::<f64>(TimeCode::new(0.0))?, Some(7.0));
@@ -2761,16 +2936,15 @@ class Marker "Marker"
     fn query_rebuilds_after_edit() -> Result<()> {
         let stage = stage()?;
         let attr = stage
-            .define_prim("/A")?
-            .set_type_name("Xform")?
-            .create_attribute("x", "double")?
-            .set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?
-            .set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
+            .define_typed_prim("/A", "Xform")?
+            .create_attribute("x", "double")?;
+        attr.set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?;
+        attr.set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
         let q = attr.query();
         assert_eq!(q.get_at::<f64>(TimeCode::new(5.0))?, Some(2.0));
 
         // Re-author the t=10 sample; the next query must reflect it.
-        let _attr = attr.set_at(vt::Value::Double(5.0), TimeCode::new(10.0))?;
+        attr.set_at(vt::Value::Double(5.0), TimeCode::new(10.0))?;
         assert_eq!(q.get_at::<f64>(TimeCode::new(5.0))?, Some(3.0));
         Ok(())
     }
@@ -2782,15 +2956,13 @@ class Marker "Marker"
     fn query_survives_unrelated_edit() -> Result<()> {
         let stage = stage()?;
         let edited = stage
-            .define_prim("/A")?
-            .set_type_name("Xform")?
-            .create_attribute("x", "double")?
-            .set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?;
+            .define_typed_prim("/A", "Xform")?
+            .create_attribute("x", "double")?;
+        edited.set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?;
         let bystander = stage
-            .define_prim("/B")?
-            .set_type_name("Xform")?
-            .create_attribute("y", "double")?
-            .set_at(vt::Value::Double(2.0), TimeCode::new(0.0))?;
+            .define_typed_prim("/B", "Xform")?
+            .create_attribute("y", "double")?;
+        bystander.set_at(vt::Value::Double(2.0), TimeCode::new(0.0))?;
 
         let edited_query = edited.query();
         let bystander_query = bystander.query();
@@ -2818,7 +2990,7 @@ class Marker "Marker"
     #[test]
     fn query_authored_after_miss() -> Result<()> {
         let stage = stage()?;
-        let prim = stage.define_prim("/A")?.set_type_name("Xform")?;
+        let prim = stage.define_typed_prim("/A", "Xform")?;
         let q = stage.attribute("/A.x")?.query();
         assert_eq!(q.get_at::<f64>(TimeCode::new(0.0))?, None);
 
@@ -2834,20 +3006,18 @@ class Marker "Marker"
     fn query_proxy_tracks_source() -> Result<()> {
         let stage = stage()?;
         let source = stage
-            .define_prim("/Source/Child")?
-            .set_type_name("Xform")?
-            .create_attribute("x", "double")?
-            .set(vt::Value::Double(1.0))?;
-        stage
-            .define_prim("/Inst")?
-            .set_metadata(
-                sdf::FieldKey::References.as_str(),
-                vt::Value::ReferenceListOp(sdf::ReferenceListOp::prepended([sdf::Reference {
-                    prim_path: sdf::path("/Source")?,
-                    ..Default::default()
-                }])),
-            )?
-            .set_instanceable(true)?;
+            .define_typed_prim("/Source/Child", "Xform")?
+            .create_attribute("x", "double")?;
+        source.set(vt::Value::Double(1.0))?;
+        let prim = stage.define_prim("/Inst")?;
+        prim.set_metadata(
+            sdf::FieldKey::References.as_str(),
+            vt::Value::ReferenceListOp(sdf::ReferenceListOp::prepended([sdf::Reference {
+                prim_path: sdf::path("/Source")?,
+                ..Default::default()
+            }])),
+        )?;
+        prim.set_instanceable(true)?;
 
         assert!(
             stage.prim("/Inst/Child")?.is_instance_proxy()?,
@@ -2856,7 +3026,7 @@ class Marker "Marker"
         let q = stage.attribute("/Inst/Child.x")?.query();
         assert_eq!(q.get_at::<f64>(TimeCode::new(0.0))?, Some(1.0));
 
-        let _source = source.set(vt::Value::Double(2.0))?;
+        source.set(vt::Value::Double(2.0))?;
         assert_eq!(q.get_at::<f64>(TimeCode::new(0.0))?, Some(2.0));
         Ok(())
     }
@@ -2866,11 +3036,9 @@ class Marker "Marker"
     #[test]
     fn query_retimed_offset() -> Result<()> {
         let stage = stage()?;
-        stage
-            .define_prim("/Source")?
-            .create_attribute("x", "double")?
-            .set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?
-            .set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
+        let attr = stage.define_prim("/Source")?.create_attribute("x", "double")?;
+        attr.set_at(vt::Value::Double(1.0), TimeCode::new(0.0))?;
+        attr.set_at(vt::Value::Double(3.0), TimeCode::new(10.0))?;
         stage.define_prim("/Prim")?.set_metadata(
             sdf::FieldKey::References.as_str(),
             vt::Value::ReferenceListOp(sdf::ReferenceListOp::prepended([sdf::Reference {
@@ -2896,12 +3064,10 @@ class Marker "Marker"
     #[test]
     fn query_samples_in() -> Result<()> {
         let stage = stage()?;
-        stage
-            .define_prim("/Source")?
-            .create_attribute("x", "double")?
-            .set_at(0.0_f64, TimeCode::new(0.0))?
-            .set_at(5.0_f64, TimeCode::new(5.0))?
-            .set_at(10.0_f64, TimeCode::new(10.0))?;
+        let attr = stage.define_prim("/Source")?.create_attribute("x", "double")?;
+        attr.set_at(0.0_f64, TimeCode::new(0.0))?;
+        attr.set_at(5.0_f64, TimeCode::new(5.0))?;
+        attr.set_at(10.0_f64, TimeCode::new(10.0))?;
         stage.define_prim("/Prim")?.set_metadata(
             sdf::FieldKey::References.as_str(),
             vt::Value::ReferenceListOp(sdf::ReferenceListOp::prepended([sdf::Reference {
@@ -2925,7 +3091,9 @@ class Marker "Marker"
         assert_eq!(q.bracketing_time_samples(17.0)?, Some((15.0, 20.0)));
         assert_eq!(q.bracketing_time_samples(30.0)?, Some((20.0, 20.0)));
 
-        let unsampled = stage.create_attribute("/Prim.y", "double")?.set(1.0_f64)?.query();
+        let attr = stage.create_attribute("/Prim.y", "double")?;
+        attr.set(1.0_f64)?;
+        let unsampled = attr.query();
         assert_eq!(unsampled.num_time_samples()?, 0);
         assert_eq!(unsampled.bracketing_time_samples(0.0)?, None);
         Ok(())
@@ -3081,11 +3249,14 @@ class Marker "Marker"
     fn blocked_has_no_value() -> Result<()> {
         let stage = schema_stage()?;
         stage.define_prim("/Sun")?.set_type_name("DistantLight")?;
-        let mine = stage.create_attribute("/Sun.mine", "double")?.set(1.0_f64)?;
+        let mine = stage.create_attribute("/Sun.mine", "double")?;
+        mine.set(1.0_f64)?;
         assert!(mine.has_value()?);
-        assert!(!mine.block()?.has_value()?);
+        mine.block()?;
+        assert!(!mine.has_value()?);
 
-        let intensity = stage.attribute("/Sun.inputs:intensity")?.block()?;
+        let intensity = stage.attribute("/Sun.inputs:intensity")?;
+        intensity.block()?;
         assert!(intensity.has_value()?);
         assert!(!intensity.has_authored_value()?);
         Ok(())
@@ -3104,8 +3275,92 @@ class Marker "Marker"
 
         let mine = stage.create_attribute("/Sun.mine", "double")?;
         assert!(!mine.has_authored_metadata("elementSize")?);
-        let mine = mine.set_metadata("elementSize", vt::Value::Int(2))?;
+        mine.set_metadata("elementSize", vt::Value::Int(2))?;
         assert!(mine.has_authored_metadata("elementSize")?);
+        Ok(())
+    }
+
+    /// A schema-declared property answers `custom`, and an attribute its
+    /// `typeName` and `variability`, from the declaration, as C++ resolves
+    /// them there before any layer. A relationship's `variability` is
+    /// ordinary metadata, and the declaration is no opinion of it.
+    #[test]
+    fn authored_declaration_fields() -> Result<()> {
+        let stage = schema_stage()?;
+        stage.define_prim("/Sun")?.set_type_name("DistantLight")?;
+
+        let rule = stage.attribute("/Sun.collection:lightLink:expansionRule")?;
+        for key in ["typeName", "variability", "custom"] {
+            assert!(rule.has_authored_metadata(key)?, "{key}");
+        }
+        assert!(rule.has_authored_metadata_key("typeName", "")?);
+        let includes = stage.relationship("/Sun.collection:lightLink:includes")?;
+        assert!(includes.has_authored_metadata("custom")?);
+        assert!(!includes.has_authored_metadata("variability")?);
+        // A handle of the other kind names nothing the stage defines.
+        let mistaken = stage.attribute("/Sun.collection:lightLink:includes")?;
+        assert!(!mistaken.has_authored_metadata("variability")?);
+        assert!(!mistaken.has_authored_metadata("custom")?);
+        Ok(())
+    }
+
+    /// Every property spec states `custom` and `variability`, so a spec that
+    /// stores neither still authors both (C++ `SdfLayer::HasField` answers a
+    /// required field's fallback).
+    #[test]
+    fn authored_required_fields() -> Result<()> {
+        let stage = schema_stage()?;
+        stage.define_prim("/P")?;
+        root_edit(&stage, |edit| {
+            let data = edit.data_mut();
+            sdf::AttributeSpec::new(
+                data,
+                "/P.x",
+                sdf::ValueTypeName::DOUBLE,
+                sdf::Variability::Varying,
+                false,
+            )?;
+            sdf::RelationshipSpec::new(data, "/P.r", sdf::Variability::Varying, false)?;
+            Ok(())
+        })?;
+
+        for key in ["custom", "variability"] {
+            assert!(stage.attribute("/P.x")?.has_authored_metadata(key)?, "{key}");
+            assert!(stage.relationship("/P.r")?.has_authored_metadata(key)?, "{key}");
+            assert!(!stage.attribute("/P.y")?.has_authored_metadata(key)?, "{key}");
+        }
+        Ok(())
+    }
+
+    /// A property a schema declares, of either kind, is not custom, an
+    /// authored `custom = true` on it included: `is_custom`, the `custom`
+    /// metadata and the flattened spec all say so (C++ `_IsCustom` and
+    /// `_GetPropCustomImpl`, which answer from `_GetSchemaProperty`).
+    #[test]
+    fn declared_never_custom() -> Result<()> {
+        let stage = schema_stage()?;
+        stage.define_prim("/Sun")?.set_type_name("DistantLight")?;
+        let attr = "/Sun.inputs:intensity";
+        let rel = "/Sun.collection:lightLink:includes";
+        root_edit(&stage, |edit| {
+            let data = edit.data_mut();
+            sdf::AttributeSpec::new(data, attr, sdf::ValueTypeName::FLOAT, sdf::Variability::Varying, true)?;
+            sdf::RelationshipSpec::new(data, rel, sdf::Variability::Varying, true)?;
+            Ok(())
+        })?;
+        let custom = sdf::FieldKey::Custom.as_str();
+        let attribute = stage.attribute(attr)?;
+        let relationship = stage.relationship(rel)?;
+        assert!(!attribute.is_custom()?);
+        assert!(!relationship.is_custom()?);
+        assert_eq!(attribute.metadata::<bool>(custom)?, Some(false));
+        assert_eq!(relationship.metadata::<bool>(custom)?, Some(false));
+
+        let flattened = stage.flatten()?;
+        for path in [attr, rel] {
+            let stored = flattened.data().try_field(&sdf::path(path)?, custom)?;
+            assert_ne!(stored.as_deref(), Some(&vt::Value::Bool(true)), "{path}");
+        }
         Ok(())
     }
 
@@ -3207,11 +3462,10 @@ class Marker "Marker"
     fn builder_clear_replaces() -> Result<()> {
         let stage = stage()?;
         stage.define_prim("/A")?;
-        stage
-            .create_attribute("/A.x", "double")?
-            .set(9.0_f64)?
-            .set_at(1.0_f64, TimeCode::new(1.0))?
-            .set_at(2.0_f64, TimeCode::new(2.0))?;
+        let attr = stage.create_attribute("/A.x", "double")?;
+        attr.set(9.0_f64)?;
+        attr.set_at(1.0_f64, TimeCode::new(1.0))?;
+        attr.set_at(2.0_f64, TimeCode::new(2.0))?;
 
         let attr = stage
             .attribute_builder("/A.x", "double")
@@ -3370,13 +3624,13 @@ class Marker "Marker"
         let stage = stage()?;
         stage.define_prim("/A")?;
         let attr = stage.create_attribute("/A.x", sdf::ValueTypeName::FLOAT)?;
-        let error = attr.clone().set(tf::Token::from("x")).expect_err("a token is no float");
+        let error = attr.set(tf::Token::from("x")).expect_err("a token is no float");
         assert!(matches!(
             error,
             StageAuthoringError::ValueType(sdf::ValueTypeError::Mismatch { .. })
         ));
         // Exact: the stage tier never coerces.
-        let error = attr.clone().set(4_i32).expect_err("an int is no float");
+        let error = attr.set(4_i32).expect_err("an int is no float");
         assert!(matches!(
             error,
             StageAuthoringError::ValueType(sdf::ValueTypeError::Mismatch { .. })
@@ -3390,7 +3644,7 @@ class Marker "Marker"
         let stage = stage()?;
         stage.define_prim("/A")?;
         let attr = stage.create_attribute("/A.x", "double3d[]")?;
-        attr.clone().set(vt::Value::ValueBlock)?;
+        attr.set(vt::Value::ValueBlock)?;
         assert!(attr.resolve_info()?.value_is_blocked());
         let error = attr.set(1.0_f64).expect_err("no value fits an unknown type");
         assert!(matches!(
@@ -3406,7 +3660,7 @@ class Marker "Marker"
         stage.define_prim("/A")?;
         let attr = stage.create_attribute("/A.x", sdf::ValueTypeName::OPAQUE)?;
         for value in [vt::Value::Opaque, vt::Value::Float(1.0)] {
-            let error = attr.clone().set(value).expect_err("opaque holds no value");
+            let error = attr.set(value).expect_err("opaque holds no value");
             assert!(matches!(
                 error,
                 StageAuthoringError::ValueType(sdf::ValueTypeError::Opaque)
@@ -3648,11 +3902,10 @@ class Marker "Marker"
     fn block_erases_samples() -> Result<()> {
         let stage = stage()?;
         stage.define_prim("/A")?;
-        let attr = stage
-            .create_attribute("/A.x", sdf::ValueTypeName::FLOAT)?
-            .set_at(1.0_f32, TimeCode::new(0.0))?
-            .set_at(3.0_f32, TimeCode::new(10.0))?
-            .block()?;
+        let attr = stage.create_attribute("/A.x", sdf::ValueTypeName::FLOAT)?;
+        attr.set_at(1.0_f32, TimeCode::new(0.0))?;
+        attr.set_at(3.0_f32, TimeCode::new(10.0))?;
+        attr.block()?;
         assert_eq!(root_field(&stage, "/A.x", "timeSamples"), None);
         assert_eq!(root_field(&stage, "/A.x", "default"), Some(vt::Value::ValueBlock));
         assert_eq!(attr.num_time_samples()?, 0);
@@ -3664,11 +3917,10 @@ class Marker "Marker"
     fn clear_default() -> Result<()> {
         let stage = stage()?;
         stage.define_prim("/A")?;
-        let attr = stage
-            .create_attribute("/A.x", sdf::ValueTypeName::FLOAT)?
-            .set(1.0_f32)?
-            .set_at(2.0_f32, TimeCode::new(5.0))?
-            .clear_default()?;
+        let attr = stage.create_attribute("/A.x", sdf::ValueTypeName::FLOAT)?;
+        attr.set(1.0_f32)?;
+        attr.set_at(2.0_f32, TimeCode::new(5.0))?;
+        attr.clear_default()?;
         assert_eq!(root_field(&stage, "/A.x", "default"), None);
         assert_eq!(attr.get_at::<f32>(TimeCode::new(5.0))?, Some(2.0), "samples survive");
         Ok(())
@@ -3678,14 +3930,13 @@ class Marker "Marker"
     fn clear_at() -> Result<()> {
         let stage = stage()?;
         stage.define_prim("/A")?;
-        let attr = stage
-            .create_attribute("/A.x", sdf::ValueTypeName::FLOAT)?
-            .set(1.0_f32)?
-            .set_at(2.0_f32, TimeCode::new(0.0))?
-            .set_at(3.0_f32, TimeCode::new(10.0))?
-            .clear_at(TimeCode::new(0.0))?;
+        let attr = stage.create_attribute("/A.x", sdf::ValueTypeName::FLOAT)?;
+        attr.set(1.0_f32)?;
+        attr.set_at(2.0_f32, TimeCode::new(0.0))?;
+        attr.set_at(3.0_f32, TimeCode::new(10.0))?;
+        attr.clear_at(TimeCode::new(0.0))?;
         assert_eq!(attr.time_samples()?, Some(vec![(10.0, vt::Value::Float(3.0))]));
-        let attr = attr.clear_at(None)?;
+        attr.clear_at(None)?;
         assert_eq!(root_field(&stage, "/A.x", "default"), None);
 
         root_edit(&stage, |e| {
@@ -3708,11 +3959,10 @@ class Marker "Marker"
     fn clear_all() -> Result<()> {
         let stage = stage()?;
         stage.define_prim("/A")?;
-        let attr = stage
-            .create_attribute("/A.x", sdf::ValueTypeName::FLOAT)?
-            .set(1.0_f32)?
-            .set_at(2.0_f32, TimeCode::new(0.0))?
-            .clear()?;
+        let attr = stage.create_attribute("/A.x", sdf::ValueTypeName::FLOAT)?;
+        attr.set(1.0_f32)?;
+        attr.set_at(2.0_f32, TimeCode::new(0.0))?;
+        attr.clear()?;
         assert_eq!(root_field(&stage, "/A.x", "default"), None);
         assert_eq!(root_field(&stage, "/A.x", "timeSamples"), None);
         assert!(root_has_spec(&stage, "/A.x"), "the spec itself stays");
@@ -3724,11 +3974,9 @@ class Marker "Marker"
     fn set_type_name() -> Result<()> {
         let stage = stage()?;
         stage.define_prim("/A")?;
-        let attr = stage
-            .create_attribute("/A.x", sdf::ValueTypeName::DOUBLE)?
-            .set(1.0_f64)?;
+        let attr = stage.create_attribute("/A.x", sdf::ValueTypeName::DOUBLE)?;
+        attr.set(1.0_f64)?;
         let error = attr
-            .clone()
             .set_type_name(sdf::ValueTypeName::FLOAT)
             .expect_err("the stored double does not fit float");
         assert!(matches!(
@@ -3737,12 +3985,15 @@ class Marker "Marker"
         ));
         assert_eq!(attr.type_name()?, Some(sdf::ValueTypeName::DOUBLE));
 
-        let attr = attr.clear_default()?.set_type_name(sdf::ValueTypeName::FLOAT)?;
+        attr.clear_default()?;
+        attr.set_type_name(sdf::ValueTypeName::FLOAT)?;
         assert_eq!(attr.type_name()?, Some(sdf::ValueTypeName::FLOAT));
 
-        let attr = attr.set(vt::Value::ValueBlock)?.set_type_name("double3d[]")?;
+        attr.set(vt::Value::ValueBlock)?;
+        attr.set_type_name("double3d[]")?;
         assert_eq!(attr.type_name()?, None, "blocks fit even an unknown type");
-        let attr = attr.set_type_name(sdf::ValueTypeName::FLOAT)?.set(1.0_f32)?;
+        attr.set_type_name(sdf::ValueTypeName::FLOAT)?;
+        attr.set(1.0_f32)?;
         let error = attr
             .set_type_name("double3d[]")
             .expect_err("a value never fits an unknown type");
@@ -3754,20 +4005,17 @@ class Marker "Marker"
     fn set_type_name_opaque() -> Result<()> {
         let stage = stage()?;
         stage.define_prim("/A")?;
-        let attr = stage
-            .create_attribute("/A.x", sdf::ValueTypeName::FLOAT)?
-            .set(1.0_f32)?;
+        let attr = stage.create_attribute("/A.x", sdf::ValueTypeName::FLOAT)?;
+        attr.set(1.0_f32)?;
         let error = attr
-            .clone()
             .set_type_name(sdf::ValueTypeName::OPAQUE)
             .expect_err("a value never fits opaque");
         assert!(matches!(
             error,
             StageAuthoringError::ValueType(sdf::ValueTypeError::Opaque)
         ));
-        let attr = attr
-            .set(vt::Value::ValueBlock)?
-            .set_type_name(sdf::ValueTypeName::OPAQUE)?;
+        attr.set(vt::Value::ValueBlock)?;
+        attr.set_type_name(sdf::ValueTypeName::OPAQUE)?;
         assert_eq!(attr.type_name()?, Some(sdf::ValueTypeName::OPAQUE));
         Ok(())
     }
@@ -4007,10 +4255,10 @@ class Marker "Marker"
 
         // The mutation fails after the spec plan says to stamp one: nothing is
         // committed, so no spec and no notice survive.
-        let error = stage
-            .attribute(path)?
-            .edit(|_spec| Err(StageAuthoringError::ReservedField { field: "probe" }))
-            .expect_err("the closure's error");
+        let error = authoring::author::<Attribute>(&stage, &sdf::path(path)?, |_spec| {
+            Err(StageAuthoringError::ReservedField { field: "probe" })
+        })
+        .expect_err("the closure's error");
         assert!(matches!(error, StageAuthoringError::ReservedField { field: "probe" }));
         assert!(!root_has_spec(&stage, path));
         assert_eq!(commits.get(), 0);
@@ -4173,7 +4421,7 @@ class Marker "Marker"
         let stage = stage()?;
         stage.define_prim("/A")?;
         let attr = stage.create_attribute("/A.x", sdf::ValueTypeName::FLOAT)?;
-        let error = attr.clone().set(tf::Token::from("x")).expect_err("mismatch");
+        let error = attr.set(tf::Token::from("x")).expect_err("mismatch");
         assert!(matches!(error, StageAuthoringError::ValueType(_)), "{error:?}");
 
         root_edit(&stage, |e| {
@@ -4203,14 +4451,14 @@ class Marker "Marker"
             vec![sdf::path("/B")?],
             "the explicit root list blocks the sublayer"
         );
-        let rel = rel.clear_targets()?;
+        rel.clear_targets()?;
         assert_eq!(
             rel.targets()?,
             vec![sdf::path("/C")?],
             "the sublayer's targets compose again"
         );
         assert!(root_has_spec(&stage, "/A.r"));
-        let rel = rel.block_targets()?;
+        rel.block_targets()?;
         assert_eq!(rel.targets()?, vec![], "an explicit empty list blocks again");
         Ok(())
     }
@@ -4258,13 +4506,13 @@ class Marker "Marker"
                     "{key}: {error:?}"
                 );
             };
-            reserved(attr.clone().set_metadata(key, 1.0_f32).expect_err(key));
-            reserved(attr.clone().update_metadata(key, |_| None).expect_err(key));
-            reserved(attr.clone().clear_metadata(key).expect_err(key));
+            reserved(attr.set_metadata(key, 1.0_f32).expect_err(key));
+            reserved(attr.update_metadata(key, |_| None).expect_err(key));
+            reserved(attr.clear_metadata(key).expect_err(key));
         }
         let rel = stage.create_relationship("/A.r")?;
         for key in ["targetPaths", "variability", "custom"] {
-            let error = rel.clone().set_metadata(key, true).expect_err(key);
+            let error = rel.set_metadata(key, true).expect_err(key);
             assert!(
                 matches!(error, StageAuthoringError::ReservedField { field } if field == key),
                 "{key}: {error:?}"
@@ -5078,11 +5326,13 @@ def \"P\" (
         assert_eq!(attr.doc()?, None);
         assert_eq!(attr.display_group()?, None);
 
-        let attr = attr.set_doc("The radius.")?.set_display_group("Shape:Size")?;
+        attr.set_doc("The radius.")?;
+        attr.set_display_group("Shape:Size")?;
         assert_eq!(attr.doc()?.as_deref(), Some("The radius."));
         assert_eq!(attr.display_group()?.as_deref(), Some("Shape:Size"));
 
-        let attr = attr.clear_doc()?.clear_display_group()?;
+        attr.clear_doc()?;
+        attr.clear_display_group()?;
         assert_eq!(attr.doc()?, None);
         assert_eq!(attr.display_group()?, None);
         Ok(())
@@ -5112,15 +5362,15 @@ class Thing "Thing" (
         let stage = Stage::builder()
             .schema_registry(SchemaRegistry::test_family(MANIFEST, SCHEMATICS))
             .in_memory("anon.usda")?;
-        let prim = stage.define_prim("/T")?.set_type_name("Thing")?;
+        let prim = stage.define_typed_prim("/T", "Thing")?;
         assert_eq!(prim.doc()?.as_deref(), Some("a thing"));
         let radius = prim.attribute("radius");
         assert_eq!(radius.doc()?.as_deref(), Some("the radius"));
         assert_eq!(radius.display_group()?.as_deref(), Some("Shape"));
 
-        let radius = radius.set_doc("mine")?;
+        radius.set_doc("mine")?;
         assert_eq!(radius.doc()?.as_deref(), Some("mine"));
-        let radius = radius.clear_doc()?;
+        radius.clear_doc()?;
         assert_eq!(radius.doc()?.as_deref(), Some("the radius"));
         Ok(())
     }
@@ -5131,7 +5381,8 @@ class Thing "Thing" (
     fn connections_through_reference() -> Result<()> {
         let (_dir, stage, child, target) = reference_scene("", "    float a\n    float b\n    float c\n")?;
         let attr = child.attribute("a");
-        attr.clone().set_connections(["/Child.b"])?.add_connection("/Child.c")?;
+        attr.set_connections(["/Child.b"])?;
+        attr.add_connection("/Child.c")?;
         assert!(attr.remove_connection("/Child.c")?);
         let layer = stage.layer(target.layer_identifier())?.expect("the referenced layer");
         let op: sdf::PathListOp = authored(&layer, "/R.a", sdf::FieldKey::ConnectionPaths).expect("authored");

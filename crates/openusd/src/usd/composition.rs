@@ -34,15 +34,17 @@
 //! make.
 
 use std::cell::{Cell, LazyCell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::mem;
+use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
 
 use crate::{Result, ar, pcp, sdf, tf};
 
-use super::sink::{Payload, Provenance, ReplayId, ResyncPaths};
+use super::sink::{Cause, Covering, Payload, Provenance, ReplayId, TxnRecord};
+use super::stage::TargetLayer;
 
 /// One transaction outcome awaiting reconciliation, in commit order.
 pub(super) enum Pending {
@@ -82,21 +84,18 @@ pub(super) struct PendingEdit {
     pub(super) footprint: Option<Rc<sdf::Footprint>>,
 }
 
-/// One reconciled transaction, handed to [`CompositionHooks::notify`] with every
-/// composition borrow released.
+/// One reconciled transaction, handed to [`CompositionHooks::deliver`] with
+/// every composition borrow released.
 ///
 /// Owns what [`CommittedChange`](super::CommittedChange) borrows, so delivery
 /// outlives the drain that produced it; `Stage` turns it back into the borrowed
-/// view through [`Payload::committed_change`].
+/// view through [`TxnRecord::committed_change`].
 pub(super) struct CompositionNotice {
-    pub(super) payload: Payload,
-    pub(super) provenance: Provenance,
-    pub(super) generation: u64,
-    pub(super) own: bool,
-    /// The undo revert the transaction replays, when it is one of its
-    /// replays.
-    pub(super) replay: Option<ReplayId>,
-    pub(super) layer_identifier: String,
+    /// The transaction record.
+    pub(super) record: TxnRecord,
+    /// The composed report, built only while a sink asks for it
+    /// ([`CompositionHooks::wants_objects`]).
+    pub(super) payload: Option<Payload>,
     /// Each edited layer's footprint, for the stage's transaction observers.
     pub(super) footprints: Vec<(pcp::LayerId, Rc<sdf::Footprint>)>,
 }
@@ -104,48 +103,52 @@ pub(super) struct CompositionNotice {
 /// What composition needs from the stage that owns it.
 ///
 /// The coordinator drives graph and cache directly; these are the three things
-/// it cannot reach — minting the weak handle the stage's layer observers hold, knowing
-/// whether a sink is installed, and delivering to sinks, which re-enters the
-/// stage.
+/// it cannot reach — minting the weak handle the stage's layer observers hold,
+/// knowing who listens and for what, and delivering to sinks, which re-enters
+/// the stage.
 pub(super) trait CompositionHooks {
     /// Subscribes the stage's recorder to a freshly interned layer's commits,
     /// returning the subscription for the layer's node to hold.
     ///
     /// Runs while the graph is borrowed mutably, which is safe because it only
     /// subscribes — it reads no composition state and re-enters nothing.
-    /// [`notify`](Self::notify) is the hook that requires the borrows released.
+    /// [`deliver`](Self::deliver) is the hook that requires the borrows
+    /// released.
     fn subscribe_layer(&self, id: pcp::LayerId, layer: &sdf::LayerHandle) -> sdf::Subscription;
 
-    /// Whether a committed-change payload is worth building, checked once per
-    /// transaction group so the no-sink path stays allocation-free.
+    /// Whether a transaction record is worth building: a sink or an internal
+    /// observer hears transactions. Checked once per transaction group, so
+    /// the path with no listener stays allocation-free.
     fn wants_notice(&self) -> bool;
 
-    /// Whether a delivered notice reaches anyone: a payload an internal
+    /// Whether a composed report is worth building, a transaction's or one
+    /// of any other cause: a sink asks for
+    /// [`Interests::OBJECTS`](super::Interests::OBJECTS). With none, no
+    /// composed report is built or queued, and what operations found is not
+    /// kept.
+    fn wants_objects(&self) -> bool {
+        self.delivers()
+    }
+
+    /// Whether a delivered notice reaches anyone: a record an internal
     /// observer wanted is not queued for delivery when no sink is installed.
     fn delivers(&self) -> bool {
         self.wants_notice()
     }
 
-    /// Delivers a reconciled transaction. Called with no composition borrow
-    /// held, so a sink may read the settled stage or author into it.
-    fn notify(&self, notice: CompositionNotice);
-
-    /// Delivers that the transaction `generation` began committing to one of
-    /// the stage's layers and did not land. Called as
-    /// [`notify`](Self::notify) is.
-    fn aborted(&self, generation: u64) {
-        let _ = generation;
-    }
-
-    /// Delivers a change to the stage that no layer edit made. Called as
-    /// [`notify`](Self::notify) is.
-    fn notify_stage(&self, notice: &StageNotice) {
-        let _ = notice;
-    }
+    /// Delivers `outgoing` to the sinks from the one `next` names on,
+    /// moving `next` past each before it hears the notice, so a sink that
+    /// unwinds leaves the sinks after it to the next delivery. Called with
+    /// no composition borrow held, so a sink may read the settled stage or
+    /// author into it.
+    fn deliver(&self, outgoing: &Outgoing, next: &Cell<u64>);
 
     /// Tells the stage's internal observers that `notice`'s transaction was
     /// reconciled. Called by the drain with its borrows released, before the
-    /// next transaction reconciles; it runs no user code.
+    /// next transaction reconciles; it runs no user code. The payload is the
+    /// transaction's own: the prototypes its snapshot's settling composes
+    /// ([`close_snapshot`](StageComposition::close_snapshot)) are not yet in
+    /// it.
     fn observe(&self, notice: &CompositionNotice) {
         let _ = notice;
     }
@@ -163,10 +166,23 @@ pub(super) trait CompositionHooks {
         let _ = layers;
     }
 
-    /// The identifiers of the stage's edit target layer and of the layers
-    /// its open edit contexts will restore as the target, which a layer
-    /// reclamation keeps.
-    fn edit_target_identifiers(&self) -> Vec<String> {
+    /// Switches prototype completion
+    /// ([`set_complete`](StageComposition::set_complete)) to what the
+    /// stage's active sinks ask for, where it changed since and no
+    /// operation is part-way. Called as a drain starts, so a subscription
+    /// that ended while its edits were made stops what only it asked for
+    /// before they settle.
+    fn match_interests(&self) {}
+
+    /// Lets go of the sinks whose subscriptions ended, where the stage is at
+    /// a boundary that allows it, after
+    /// [`match_interests`](Self::match_interests). Called at the end of each
+    /// drain.
+    fn reap_sinks(&self) {}
+
+    /// The layers of the stage's edit target and of the targets its open
+    /// edit contexts will restore, which a layer reclamation keeps.
+    fn edit_target_layers(&self) -> Vec<TargetLayer> {
         Vec::new()
     }
 
@@ -178,14 +194,66 @@ pub(super) trait CompositionHooks {
     }
 }
 
-/// One notice waiting in the outbox for delivery.
+/// One notice the outbox holds.
 enum Notice {
     /// A transaction that landed.
-    Committed(Box<CompositionNotice>),
+    Committed(Rc<CompositionNotice>),
     /// A transaction that did not land, by id.
     Aborted(u64),
-    /// A change to the stage that no layer edit made.
-    Stage(StageNotice),
+    /// A change to the stage that no layer edit made, with the generation
+    /// of the commit a follow-up queued it behind ([`Anchor::Commit`]).
+    Stage(Option<u64>, StageNotice),
+    /// A notice going out, kept at the front of the outbox while it does,
+    /// with the serial it went out under: a sink that unwinds leaves it
+    /// there, to go on to the sinks after it at the next delivery
+    /// ([`StageComposition::cursor`]).
+    Outgoing(Outgoing, u64),
+}
+
+impl Notice {
+    /// The notice as it goes out, in delivery order: a transaction's record,
+    /// then its composed report when that names anything. `None` for a
+    /// notice going out already.
+    fn into_outgoing(self) -> Option<(Outgoing, Option<Outgoing>)> {
+        Some(match self {
+            Self::Committed(notice) => {
+                let objects = notice.payload.as_ref().is_some_and(|payload| !payload.is_empty());
+                let objects = objects.then(|| Outgoing::Objects(Rc::clone(&notice)));
+                (Outgoing::Record(notice), objects)
+            }
+            Self::Aborted(generation) => (Outgoing::Aborted(generation), None),
+            Self::Stage(anchor, notice) => (Outgoing::Stage(anchor, Rc::new(notice)), None),
+            Self::Outgoing(..) => return None,
+        })
+    }
+}
+
+/// A notice as it goes out to the stage's sinks
+/// ([`CompositionHooks::deliver`]).
+#[derive(Clone)]
+pub(super) enum Outgoing {
+    /// A transaction's record.
+    Record(Rc<CompositionNotice>),
+    /// What a transaction changed in the composed scene, its non-empty
+    /// payload, queued right behind its record as the record goes out.
+    Objects(Rc<CompositionNotice>),
+    /// A transaction that did not land, by id.
+    Aborted(u64),
+    /// A change to the stage that no layer edit made, with the generation
+    /// of the commit a follow-up queued it behind.
+    Stage(Option<u64>, Rc<StageNotice>),
+}
+
+impl Outgoing {
+    /// The transaction the notice is about, for a record, its report or a
+    /// follow-up queued behind it.
+    fn generation(&self) -> Option<u64> {
+        match self {
+            Self::Record(notice) | Self::Objects(notice) => Some(notice.record.generation),
+            Self::Stage(anchor, _) => *anchor,
+            Self::Aborted(_) => None,
+        }
+    }
 }
 
 /// A change to the stage that no layer edit made, delivered in order with the
@@ -193,19 +261,39 @@ enum Notice {
 pub(super) enum StageNotice {
     /// The edit target changed.
     EditTarget,
-    /// The load rules changed, resyncing these paths.
-    LoadRules(ResyncPaths),
-    /// The failed loads were tried again, resyncing these paths.
-    LoadsRetried(ResyncPaths),
-    /// What an operation discovered that no other notice carries: the prims
-    /// a read's or a mutation's layer loads dropped or restaled.
-    Recomposed(ResyncPaths),
-    /// A layer was muted or unmuted, resyncing these paths.
-    Muting {
-        layer: String,
-        muted: bool,
-        resynced: ResyncPaths,
-    },
+    /// The layer `layer` was muted or unmuted.
+    Muting { layer: String, muted: bool },
+    /// The composed scene changed for this cause, as the report says
+    /// ([`StageSink::objects_changed`](super::StageSink::objects_changed)).
+    Objects(Cause, Box<Payload>),
+}
+
+impl StageNotice {
+    /// The notice of what `cause` resynced, each of `subtrees` with
+    /// everything beneath it, and of `discovered`, the prototype roots reads
+    /// composed.
+    fn objects(cause: Cause, subtrees: Vec<sdf::Path>, discovered: Vec<sdf::Path>) -> Self {
+        let mut payload = Payload::structural(subtrees);
+        if !discovered.is_empty() {
+            payload.discover(discovered);
+        }
+        Self::Objects(cause, Box::new(payload))
+    }
+
+    /// Whether a sink hears the notice: one asking for composed reports
+    /// ([`CompositionHooks::wants_objects`]) for a report, any sink for the
+    /// rest.
+    fn reaches(&self, hooks: &dyn CompositionHooks) -> bool {
+        match self {
+            Self::Objects(..) => hooks.wants_objects(),
+            Self::EditTarget | Self::Muting { .. } => hooks.delivers(),
+        }
+    }
+
+    /// Whether the notice is a composed report that names nothing.
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Objects(_, payload) if payload.is_empty())
+    }
 }
 
 /// Whether a [`fixpoint`](StageComposition::fixpoint)'s caller drained the
@@ -231,6 +319,53 @@ pub(super) enum Interrupted {
     /// is poisoned.
     Failed(pcp::QueryError),
 }
+
+/// What an owner's registrations ([`pcp::Owner`]) are reported in.
+enum Target {
+    /// A drain snapshot's: the commit's notice when it settled one
+    /// transaction, its [`Cause::Settlement`] notice otherwise.
+    Snapshot,
+    /// A mutation's own notice.
+    Mutation,
+    /// What operations found ([`StageComposition::discover`]): a read's, or
+    /// the work that survived the operation that queued it
+    /// ([`CARRY`]), reported at the next boundary.
+    Found,
+    /// Nothing: registrations under temporary load rules. The work that
+    /// only restores the population they left goes to [`SILENT`].
+    Discard,
+    /// A notice of this cause behind its anchor, once its work settles or
+    /// the operation it ran inside returns: what a snapshot or a mutation
+    /// left unsettled while an enclosing operation ran on, or what loads
+    /// several owners demanded together caused.
+    FollowUp(Anchor, Cause),
+}
+
+/// Where a follow-up's notice goes ([`Target::FollowUp`]).
+#[derive(Debug, Clone, Copy)]
+enum Anchor {
+    /// Behind the commit of this generation.
+    Commit(u64),
+    /// Behind every notice queued.
+    Back,
+}
+
+/// The owner of work a read left unsettled: what settling it registers is
+/// reported as what reads discovered
+/// ([`ObjectsChanged::discovered`](super::ObjectsChanged::discovered)).
+/// Work any other owner holds outranks it in a claim, whatever path either
+/// covers ([`pcp::Owner::LEAST`]).
+const READ: pcp::Owner = pcp::Owner::LEAST;
+
+/// The owner of work that survived the operation that queued it: what
+/// settling it registers is reported with what operations found.
+const CARRY: pcp::Owner = pcp::Owner::new(1);
+
+/// The owner of work that only restores the population temporary load
+/// rules left: what settling it registers is not reported, save a root no
+/// sink was told of, which is reported with what operations found
+/// ([`CARRY`]).
+const SILENT: pcp::Owner = pcp::Owner::new(2);
 
 /// What a panic interrupted when it poisoned the stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,10 +452,39 @@ pub(super) struct StageComposition {
     /// delivery only reconciles: what it adds waits behind the notices already
     /// here.
     outbox: RefCell<VecDeque<Notice>>,
+    /// The sink the notice going out at the front of the outbox goes on to
+    /// ([`CompositionHooks::deliver`]). It is kept across a sink that
+    /// unwinds, and reset once the notice leaves the front.
+    cursor: Cell<u64>,
+    /// The last serial a notice went out under ([`Notice::Outgoing`]).
+    serials: Cell<u64>,
     /// What reads and other operations outside a drain found that no notice
     /// carries ([`discover`](Self::discover)): the next drain's snapshot
     /// reports it with its own findings.
     discovered: RefCell<Vec<sdf::Path>>,
+    /// The prototype roots reads composed and made public for the first
+    /// time, reported with what operations found as discoveries
+    /// ([`ObjectsChanged::discovered`](super::ObjectsChanged::discovered)),
+    /// not as changes.
+    read_roots: RefCell<Vec<sdf::Path>>,
+    /// Whether a sink is told of the prototypes composition registers
+    /// ([`listen`](Self::listen)): owners are handed out and work is
+    /// recorded for them only then.
+    listening: Cell<bool>,
+    /// The registration scopes open, innermost last
+    /// ([`open_scope`](Self::open_scope)): each the owner of the work an
+    /// operation queues, and of what settling it registers.
+    scopes: RefCell<Vec<pcp::Owner>>,
+    /// What each owner's registrations are reported in.
+    targets: RefCell<HashMap<pcp::Owner, Target>>,
+    /// The registrations taken from the cache that no notice names yet,
+    /// each with the owner it is credited to.
+    credited: RefCell<Vec<(sdf::Path, pcp::Owner)>>,
+    /// The owners whose notice waits for their work to settle
+    /// ([`settle_follow_ups`](Self::settle_follow_ups)).
+    follow_ups: RefCell<Vec<pcp::Owner>>,
+    /// The last owner id handed out, past [`CARRY`] and [`SILENT`].
+    owners: Cell<u64>,
     /// The stack sweeps and layer reclaims skipped away from a boundary
     /// ([`at_boundary`](Self::at_boundary)).
     deferred: Cell<Deferred>,
@@ -368,7 +532,16 @@ impl StageComposition {
             store,
             pending: RefCell::new(Vec::new()),
             outbox: RefCell::default(),
+            cursor: Cell::new(0),
+            serials: Cell::new(0),
             discovered: RefCell::default(),
+            read_roots: RefCell::default(),
+            listening: Cell::new(false),
+            scopes: RefCell::default(),
+            targets: RefCell::default(),
+            credited: RefCell::default(),
+            follow_ups: RefCell::default(),
+            owners: Cell::new(SILENT.id()),
             deferred: Cell::default(),
             poisoned: Cell::new(None),
             snapshots: Cell::new(0),
@@ -585,6 +758,12 @@ impl StageComposition {
     /// [`pcp::QueryError::Poisoned`] on a poisoned stage.
     pub(super) fn settle(&self, hooks: &dyn CompositionHooks) -> Result<(), pcp::QueryError> {
         self.process_pending(hooks);
+        self.check_settled()
+    }
+
+    /// Fails with what makes the stage unreadable now: its poisoning, or
+    /// the store or composition being held ([`is_settled`](Self::is_settled)).
+    fn check_settled(&self) -> Result<(), pcp::QueryError> {
         if let Some(poisoned) = self.poisoned.get() {
             return Err(poisoned.error());
         }
@@ -672,15 +851,19 @@ impl StageComposition {
             self.pending.take();
             self.outbox.take();
             self.discovered.take();
+            self.read_roots.take();
             self.deferred.take();
+            hooks.reap_sinks();
             return;
         }
-        // A mutation's scope delivers nothing, so a read inside it with
-        // notices queued has nothing to drain either.
-        if self.pending_is_empty() && (self.quiet.get() || self.outbox.borrow().is_empty()) {
+        // A mutation's scope delivers nothing, and neither does a drain
+        // inside a delivery, which leaves the outbox to it: a read inside
+        // either with notices queued has nothing to drain.
+        if self.pending_is_empty() && (self.quiet.get() || self.delivering.get() || self.outbox.borrow().is_empty()) {
             // Reclamation a panic kept a delivery's drain from finishing
             // finishes at the next call.
             self.reclaim_deferred(hooks);
+            hooks.reap_sinks();
             return;
         }
         // A layer freed while the drain or a delivery runs drops at the end,
@@ -700,8 +883,10 @@ impl StageComposition {
             }
         }
         // The outermost drain ends at a boundary: the layers a mutation
-        // inside its delivery left go now.
+        // inside its delivery left go now, and the sinks whose
+        // subscriptions ended in it.
         self.reclaim_deferred(hooks);
+        hooks.reap_sinks();
     }
 
     /// Makes the reclamation skipped away from a boundary, unless a drain
@@ -764,6 +949,26 @@ impl StageComposition {
         !self.delivering.get() && !self.reclaims_held.get() && self.sweepable()
     }
 
+    /// Whether no composition operation is part-way: no drain reconciles,
+    /// no mutation or layer load runs, no registration scope is open, and
+    /// nothing borrows the composition. A delivery is not an operation: its
+    /// sinks' reads start their own.
+    pub(super) fn is_idle(&self) -> bool {
+        !self.quiet.get()
+            && !self.reconciling.get()
+            && !self.loading.get()
+            && !self.layers.is_borrowed()
+            && !self.cache.is_borrowed()
+            && self.scopes.borrow().is_empty()
+    }
+
+    /// Whether the stage's sink set may change now: the composition is
+    /// [idle](Self::is_idle), no delivery runs and no edit holds the layers'
+    /// store.
+    pub(super) fn at_sink_boundary(&self) -> bool {
+        self.is_idle() && !self.delivering.get() && self.store.ensure_writable().is_ok()
+    }
+
     /// Whether stacks may be swept now: no layer load is part-way through,
     /// nothing borrows the composition or holds the layers' store, and the
     /// stage is not poisoned. A drain sweeps between its phases, so one
@@ -799,6 +1004,7 @@ impl StageComposition {
         if self.reconciling.get() || self.loading.get() || self.layers.is_borrowed() || self.cache.is_borrowed() {
             return Err(sdf::LayerError::Busy.into());
         }
+        hooks.match_interests();
         // No layer is freed, and so no sink of one runs, while transactions
         // are applied: a freed layer's sink could commit and be reconciled
         // ahead of the snapshot.
@@ -849,23 +1055,56 @@ impl StageComposition {
             let retries = mem::take(&mut retry) && reloaded;
             // What operations found since the last drain is reported with
             // what this snapshot finds, after its transactions, less what
-            // their notices cover.
+            // their notices cover, with what reads discovered.
             let mut found = self.discovered.take();
-            let mut covered = sdf::Covering::default();
+            let mut roots = self.read_roots.take();
+            let mut covered = Covering::default();
             let mut retries_sublayers = false;
+            // The snapshot owns the work its transactions queue, and the
+            // transactions it settles together are these.
+            let snapshot = self.open_scope(Target::Snapshot);
+            let mut edits = Vec::new();
             while let Some(group) = next_group(&mut drained) {
                 match group {
                     Group::Aborted(generation) => {
                         hooks.observe_abort(generation);
                         if hooks.delivers() {
-                            self.outbox.borrow_mut().push_back(Notice::Aborted(generation));
+                            self.enqueue(Notice::Aborted(generation));
                         }
                     }
-                    Group::Stage(notice) => self.outbox.borrow_mut().push_back(Notice::Stage(notice)),
+                    Group::Stage(mut notice) if notice.reaches(hooks) => {
+                        // What operations found, and the roots reads
+                        // discovered, are told ahead of a notice naming
+                        // every prototype, as a mutation tells them ahead of
+                        // its own ([`mark`](Self::mark)), less what the
+                        // notices before it name a change of. A prototype
+                        // root found is kept, as at the snapshot's end.
+                        if let StageNotice::Objects(Cause::Interpolation, _) = notice {
+                            found.extend(self.discovered.take());
+                            found.extend(self.take_credits(CARRY));
+                            found.retain(|path| is_prototype_root(path) || !covered.covers(path));
+                            roots.extend(self.read_roots.take());
+                            roots.extend(self.take_credits(READ));
+                            // A read still open registered its roots before
+                            // the notice too: a sink is delivered to between
+                            // the read's prims. Its scope stays open for what
+                            // it registers next.
+                            for reader in self.open_readers() {
+                                roots.extend(self.take_credits(reader));
+                            }
+                            roots.retain(|root| !covered.names(root));
+                            let found = mem::take(&mut found);
+                            self.report(None, Cause::Found, found, mem::take(&mut roots), hooks);
+                        }
+                        self.name_prototypes(&mut notice);
+                        self.enqueue(Notice::Stage(None, notice));
+                    }
+                    Group::Stage(_) => {}
                     // A panic applying a transaction poisons the stage,
                     // naming it.
                     Group::Edit(mut group) => {
                         let generation = group[0].generation;
+                        edits.push(generation);
                         let apply = || self.apply_change_sets(&mut group, &mut covered, hooks);
                         retries_sublayers |= self.guarded(Poisoned::Apply(generation), apply);
                     }
@@ -904,13 +1143,344 @@ impl StageComposition {
                     }
                 }
             }
+            // A drain a read's loads need settles nothing, and leaves its
+            // work to the settlement the read runs on with.
+            if let Some(owner) = snapshot.close() {
+                self.close_snapshot(owner, &edits, &mut covered, &mut found, hooks);
+            }
             // What settling the snapshot's work found follows its notices,
             // with what its own composition found, less what they reported.
+            // A prototype root is kept: what a read registered stays with
+            // what the read found, a later edit covering it or not.
             found.extend(self.discovered.take());
-            found.retain(|path| !covered.covers(path));
-            self.report(None, StageNotice::Recomposed, found, hooks);
+            found.retain(|path| is_prototype_root(path) || !covered.covers(path));
+            let cause = match edits.is_empty() {
+                true => Cause::Found,
+                false => Cause::Settlement(edits),
+            };
+            // A root the snapshot's notices name a change of, a retirement
+            // among them, is told there, ahead of this notice: it is no
+            // discovery after it.
+            roots.extend(self.read_roots.take());
+            roots.retain(|root| !covered.names(root));
+            self.report(None, cause, found, roots, hooks);
+            self.settle_follow_ups(hooks);
         }
         Ok(())
+    }
+
+    /// Opens a registration scope whose registrations are reported in
+    /// `target`, while a sink listens ([`listen`](Self::listen)), and
+    /// records the work queued from here on for its owner. `None` while no
+    /// sink listens, or while the cache is borrowed, when the operation
+    /// fails as busy before it composes anything.
+    fn open_scope(&self, target: Target) -> Scope<'_> {
+        let owner = (self.listening.get() && !self.cache.is_borrowed()).then(|| {
+            let owner = self.new_owner(target);
+            self.scopes.borrow_mut().push(owner);
+            self.cache.borrow_mut().set_owner(Some(owner));
+            owner
+        });
+        Scope {
+            composition: self,
+            owner,
+        }
+    }
+
+    /// Abandons `owner`'s scope, which an early return or a panic left
+    /// unclosed: its work, and the roots credited to it, go to the scope it
+    /// was opened in, or to [`CARRY`] once none is open ([`READ`] for a
+    /// read's), which report them.
+    /// A temporary scope's rules end, and what it registered stays private
+    /// ([`end_temporary`](Self::end_temporary)). Each borrow is only tried:
+    /// a panic may have left one held, and this runs as it unwinds.
+    fn abandon(&self, owner: pcp::Owner) {
+        if !self.listening.get() {
+            return;
+        }
+        let Ok(mut scopes) = self.scopes.try_borrow_mut() else {
+            return;
+        };
+        scopes.retain(|open| *open != owner);
+        let current = scopes.last().copied().unwrap_or(CARRY);
+        drop(scopes);
+        let target = self
+            .targets
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut targets| targets.remove(&owner));
+        let temporary = matches!(target, Some(Target::Discard));
+        let heir = match target {
+            Some(Target::Discard) => SILENT,
+            Some(Target::Found) if current == CARRY => READ,
+            _ => current,
+        };
+        if self.cache.is_borrowed() {
+            return;
+        }
+        let mut cache = self.cache.borrow_mut();
+        if current == CARRY {
+            cache.end_claims();
+        }
+        if temporary {
+            cache.discard_notifications(owner);
+            cache.set_private(None);
+        }
+        cache.set_owner(Some(current));
+        cache.reown(owner, heir);
+        if let Ok(mut credited) = self.credited.try_borrow_mut() {
+            credited.extend(credits(cache.take_minted()));
+            credited.retain(|(_, credit)| !(temporary && *credit == owner));
+            for (_, credit) in credited.iter_mut() {
+                if *credit == owner {
+                    *credit = heir;
+                }
+            }
+        }
+    }
+
+    /// Hands out an owner whose registrations are reported in `target`. A
+    /// read's ([`Target::Found`]) ranks as [`READ`] does, below every other
+    /// owner in a claim ([`pcp::Owner::least`]): an instance that work of a
+    /// read and of an edit both cover is the edit's.
+    fn new_owner(&self, target: Target) -> pcp::Owner {
+        let id = self.owners.get() + 1;
+        self.owners.set(id);
+        let owner = match target {
+            Target::Found => pcp::Owner::least(id),
+            _ => pcp::Owner::new(id),
+        };
+        self.targets.borrow_mut().insert(owner, target);
+        owner
+    }
+
+    /// Closes `owner`'s scope ([`open_scope`](Self::open_scope)), recording
+    /// work for the scope it was opened in, or for [`CARRY`] once none is
+    /// open. Returns the roots credited to it, and whether work it owns is
+    /// left unsettled ([`leave`](Self::leave)).
+    fn close_scope(&self, owner: pcp::Owner) -> (Vec<sdf::Path>, bool) {
+        // The last sink left while the scope was open, and the scopes went
+        // with it ([`forget_discovered`](Self::forget_discovered)).
+        if !self.listening.get() {
+            return (Vec::new(), false);
+        }
+        let (current, outermost) = {
+            let mut scopes = self.scopes.borrow_mut();
+            // The sinks were all removed and others installed while it was
+            // open: the scope went with the first set.
+            if !scopes.contains(&owner) {
+                return (Vec::new(), false);
+            }
+            debug_assert_eq!(scopes.last(), Some(&owner), "a scope closes innermost first");
+            scopes.retain(|open| *open != owner);
+            (scopes.last().copied().unwrap_or(CARRY), scopes.is_empty())
+        };
+        let remaining = {
+            let mut cache = self.cache.borrow_mut();
+            cache.set_owner(Some(current));
+            if outermost {
+                cache.end_claims();
+            }
+            cache.has_work_of(owner)
+        };
+        let roots = self.take_credits(owner);
+        self.targets.borrow_mut().remove(&owner);
+        (roots, remaining)
+    }
+
+    /// Closes a drain snapshot's scope: the roots credited to it go to the
+    /// commit's notice, and to each interpolation change queued behind it,
+    /// when the snapshot settled one transaction, `edits` holding its
+    /// generation alone, and to `found`, which its
+    /// [`Cause::Settlement`] notice reports, when it settled several
+    /// together against the layers as the last of them left them. What work
+    /// that outlived its own operation registered goes to `found` too, and
+    /// what work a read left registered to the roots reads discovered, while
+    /// a sink asks for composed reports.
+    fn close_snapshot(
+        &self,
+        owner: pcp::Owner,
+        edits: &[u64],
+        covered: &mut Covering,
+        found: &mut Vec<sdf::Path>,
+        hooks: &dyn CompositionHooks,
+    ) {
+        let (roots, remaining) = self.close_scope(owner);
+        let single = match edits {
+            [generation] => Some(*generation),
+            _ => None,
+        };
+        let mut outbox = self.outbox.borrow_mut();
+        let committed = single.filter(|_| !roots.is_empty()).and_then(|generation| {
+            outbox.iter().position(|notice| {
+                matches!(notice, Notice::Committed(notice)
+                    if notice.record.generation == generation && notice.payload.is_some())
+            })
+        });
+        match committed {
+            Some(at) => {
+                // What the commit names covers what settling found beneath.
+                for root in &roots {
+                    covered.insert(root.clone());
+                }
+                name_behind(&mut outbox, at + 1, || roots.clone());
+                if let Some(Notice::Committed(notice)) = outbox.get_mut(at)
+                    && let Some(payload) = Rc::get_mut(notice)
+                        .expect("a queued commit is shared only once it goes out")
+                        .payload
+                        .as_mut()
+                {
+                    payload.add_resynced(roots);
+                }
+            }
+            None => found.extend(roots),
+        }
+        drop(outbox);
+        found.extend(self.take_credits(CARRY));
+        self.keep_read(self.take_credits(READ), hooks);
+        if remaining {
+            let anchor = single.map_or(Anchor::Back, Anchor::Commit);
+            self.leave(owner, anchor, Cause::Settlement(edits.to_vec()));
+        }
+    }
+
+    /// The owners of the scopes reads opened that are still open
+    /// ([`scoped_read`](Self::scoped_read)), outermost first.
+    fn open_readers(&self) -> Vec<pcp::Owner> {
+        let targets = self.targets.borrow();
+        (self.scopes.borrow().iter())
+            .filter(|owner| matches!(targets.get(owner), Some(Target::Found)))
+            .copied()
+            .collect()
+    }
+
+    /// Takes the roots the cache credited to `owner` since they were last
+    /// taken.
+    fn take_credits(&self, owner: pcp::Owner) -> Vec<sdf::Path> {
+        let mut credited = self.credited.take();
+        let minted = self.cache.borrow_mut().take_minted();
+        credited.reserve(minted.len());
+        credited.extend(credits(minted));
+        let (taken, kept): (Vec<_>, Vec<_>) = credited.into_iter().partition(|(_, credit)| *credit == owner);
+        self.credited.replace(kept);
+        taken.into_iter().map(|(root, _)| root).collect()
+    }
+
+    /// Hands the work `owner` left unsettled on: to a follow-up of `cause`
+    /// behind its notice at `anchor` while an enclosing operation runs on,
+    /// which may settle it, and to [`CARRY`] once no scope is open.
+    fn leave(&self, owner: pcp::Owner, anchor: Anchor, cause: Cause) {
+        if self.scopes.borrow().is_empty() {
+            self.cache.borrow_mut().reown(owner, CARRY);
+            return;
+        }
+        let follow = self.new_owner(Target::FollowUp(anchor, cause));
+        self.cache.borrow_mut().reown(owner, follow);
+        self.follow_ups.borrow_mut().push(follow);
+    }
+
+    /// Queues the notice of each follow-up whose work settled, and, once no
+    /// scope is open, of every follow-up, what is left of its work going to
+    /// [`CARRY`]. What [`CARRY`] registered joins what operations found, and
+    /// what [`READ`] registered the roots reads discovered, each while a sink
+    /// asks for composed reports.
+    fn settle_follow_ups(&self, hooks: &dyn CompositionHooks) {
+        if !self.listening.get() {
+            return;
+        }
+        let returned = self.scopes.borrow().is_empty();
+        let follow_ups = self.follow_ups.take();
+        let mut waiting = Vec::new();
+        for follow in follow_ups {
+            let remaining = self.cache.borrow().has_work_of(follow);
+            if remaining && !returned {
+                waiting.push(follow);
+                continue;
+            }
+            if remaining {
+                self.cache.borrow_mut().reown(follow, CARRY);
+            }
+            let roots = self.take_credits(follow);
+            let (anchor, cause) = match self.targets.borrow_mut().remove(&follow) {
+                Some(Target::FollowUp(anchor, cause)) => (anchor, cause),
+                _ => (Anchor::Back, Cause::Settlement(Vec::new())),
+            };
+            if !roots.is_empty() && hooks.wants_objects() {
+                self.insert_after(anchor, StageNotice::objects(cause, roots, Vec::new()));
+            }
+        }
+        self.follow_ups.borrow_mut().extend(waiting);
+        let carried = self.take_credits(CARRY);
+        self.discover(carried, hooks);
+        self.keep_read(self.take_credits(READ), hooks);
+    }
+
+    /// Queues `notice` behind `anchor` in the outbox.
+    fn insert_after(&self, anchor: Anchor, notice: StageNotice) {
+        if self.poisoned.get().is_some() {
+            return;
+        }
+        let outbox = self.outbox.borrow();
+        // A commit's notices, its record, its report and the follow-ups
+        // queued behind it, whether still queued or going out, stand
+        // together: the notice goes behind the last of them.
+        let (at, generation) = match anchor {
+            Anchor::Commit(generation) => {
+                let at = outbox
+                    .iter()
+                    .rposition(|queued| match queued {
+                        Notice::Committed(committed) => committed.record.generation == generation,
+                        Notice::Stage(anchor, _) => *anchor == Some(generation),
+                        Notice::Outgoing(outgoing, _) => outgoing.generation() == Some(generation),
+                        Notice::Aborted(_) => false,
+                    })
+                    .map_or(outbox.len(), |at| at + 1);
+                (at, Some(generation))
+            }
+            Anchor::Back => (outbox.len(), None),
+        };
+        drop(outbox);
+        self.place(at, generation, notice);
+    }
+
+    /// Opens a scope for a walk under temporary load rules
+    /// (`Stage::find_loadable`): every registration it makes is credited to
+    /// it and kept private ([`pcp::IndexCache::set_private`]), and walks
+    /// other owners queued wait until it ends
+    /// ([`end_temporary`](Self::end_temporary)). The structural work an
+    /// earlier such scope left to restore the population ([`SILENT`]) is the
+    /// new scope's until it ends: settled under its rules, it registers
+    /// privately too. The walks [`SILENT`] queued for the roots it made
+    /// public stay its own.
+    pub(super) fn begin_temporary(&self) -> Scope<'_> {
+        let scope = self.open_scope(Target::Discard);
+        if let Some(owner) = scope.owner {
+            let mut cache = self.cache.borrow_mut();
+            cache.set_private(Some(owner));
+            cache.reown_structural(SILENT, owner);
+        }
+        scope
+    }
+
+    /// Ends `owner`'s temporary scope ([`begin_temporary`](Self::begin_temporary)),
+    /// once the original rules are restored and what the swaps dropped has
+    /// settled: its notification work is dropped, and the structural work
+    /// it left goes to [`SILENT`], which restores the population and
+    /// reports only the roots it makes public.
+    pub(super) fn end_temporary(&self, scope: Scope<'_>, hooks: &dyn CompositionHooks) {
+        let Some(owner) = scope.close() else {
+            return;
+        };
+        {
+            let mut cache = self.cache.borrow_mut();
+            cache.discard_notifications(owner);
+            cache.set_private(None);
+        }
+        let (_, remaining) = self.close_scope(owner);
+        if remaining {
+            self.cache.borrow_mut().reown(owner, SILENT);
+        }
+        self.settle_follow_ups(hooks);
     }
 
     /// Starts a settlement round, at a drain or a mutation the stage's caller
@@ -965,7 +1535,7 @@ impl StageComposition {
     }
 
     /// Delivers what operations outside a drain found
-    /// ([`discover`](Self::discover)) as a [`StageNotice::Recomposed`], ahead
+    /// ([`discover`](Self::discover)) as a [`Cause::Found`] notice, ahead
     /// of the notices of the edits pending, which were committed after it:
     /// a boundary the stage's caller chooses. Inside a delivery the notice
     /// waits behind the ones being delivered.
@@ -975,7 +1545,33 @@ impl StageComposition {
     /// layers' store, a mutation, a drain or a layer load runs, or the
     /// composition is borrowed. Fails with [`pcp::QueryError::Poisoned`] on a
     /// poisoned stage, which delivers nothing.
+    ///
+    /// A sink can read during the delivery and find what the flush had
+    /// already taken, so the flush runs again while anything is left: each
+    /// pass delivers what the sinks found during the one before. A later pass
+    /// that fails with `Busy` ends the flush with `Ok`, what is left waiting
+    /// for the next delivery ([`has_undelivered`](Self::has_undelivered)
+    /// still holds), and a pass that poisons the stage fails with
+    /// [`pcp::QueryError::Poisoned`]. Called from a sink, it makes one pass,
+    /// whose notice waits behind the ones being delivered.
     pub(super) fn flush(&self, hooks: &dyn CompositionHooks) -> Result<(), pcp::QueryError> {
+        self.flush_pass(hooks)?;
+        loop {
+            if let Some(poisoned) = self.poisoned.get() {
+                return Err(poisoned.error());
+            }
+            if self.delivering.get() || !self.has_undelivered() {
+                return Ok(());
+            }
+            match self.flush_pass(hooks) {
+                Err(error) if error.is_busy() => return Ok(()),
+                result => result?,
+            }
+        }
+    }
+
+    /// One pass of [`flush`](Self::flush), failing where it does.
+    fn flush_pass(&self, hooks: &dyn CompositionHooks) -> Result<(), pcp::QueryError> {
         if let Some(poisoned) = self.poisoned.get() {
             return Err(poisoned.error());
         }
@@ -988,54 +1584,235 @@ impl StageComposition {
         {
             return Err(sdf::LayerError::Busy.into());
         }
-        let found = self.discovered.take();
-        self.report(None, StageNotice::Recomposed, found, hooks);
+        // What operations found predates every edit queued, so its notice
+        // goes ahead of theirs. The edits are reconciled first, so what
+        // survived its operation settles against the layers they leave, in
+        // a round of its own, and is reported with what was found.
+        let at = self.outbox.borrow().len();
+        let mut found = self.discovered.take();
+        let mut roots = self.read_roots.take();
+        found.extend(self.take_credits(CARRY));
+        roots.extend(self.take_credits(READ));
+        // The work operations left is the flush's from here on: what
+        // settling it registers goes out in the flush's notice, settled by
+        // the drain or after it, the work reads left as discoveries. That
+        // work keeps the rank of [`READ`]'s, below every other owner's.
+        let scope = self.open_scope(Target::Mutation);
+        let reader = scope.owner.map(|owner| {
+            let reader = self.new_owner(Target::Found);
+            let mut cache = self.cache.borrow_mut();
+            cache.reown(CARRY, owner);
+            cache.reown(READ, reader);
+            reader
+        });
+        if !self.pending_is_empty()
+            && let Err(error) = self.reconcile(true, hooks)
+        {
+            // What was found waits for the next delivery, while a sink asks
+            // for composed reports.
+            roots.extend(reader.map(|reader| self.end_reader(reader)).unwrap_or_default());
+            self.discover(found, hooks);
+            self.keep_read(roots, hooks);
+            return Err(error);
+        }
+        if self.listening.get() {
+            self.begin_round();
+            self.guarded(Poisoned::Compose, || {
+                self.settle_work(Settled::Required, hooks, &mut found);
+            });
+        }
+        if let Some(owner) = scope.close() {
+            self.close_mutation(owner, &Cause::Found, &mut found);
+        }
+        if let Some(reader) = reader {
+            roots.extend(self.end_reader(reader));
+        }
+        self.settle_follow_ups(hooks);
+        found.extend(self.discovered.take());
+        roots.extend(self.read_roots.take());
+        if !(found.is_empty() && roots.is_empty()) && hooks.wants_objects() {
+            self.queue_at(at, StageNotice::objects(Cause::Found, found, roots), hooks);
+        }
         self.process_pending(hooks);
         Ok(())
     }
 
-    /// Drops what operations found for no sink to hear: the last sink left.
+    /// Whether a [`flush`](Self::flush) has anything to deliver: an edit
+    /// pending, or what reads or operations found since the last delivery.
+    pub(super) fn has_undelivered(&self) -> bool {
+        !self.pending_is_empty()
+            || !self.discovered.borrow().is_empty()
+            || !self.read_roots.borrow().is_empty()
+            || self
+                .credited
+                .borrow()
+                .iter()
+                .any(|(_, owner)| [CARRY, READ].contains(owner))
+    }
+
+    /// Ends `reader`, the owner a [`flush`](Self::flush) holds the work
+    /// reads left under while it settles: returns the roots credited to it,
+    /// and hands what is left of its work back to [`READ`].
+    fn end_reader(&self, reader: pcp::Owner) -> Vec<sdf::Path> {
+        self.targets.borrow_mut().remove(&reader);
+        let roots = self.take_credits(reader);
+        let mut cache = self.cache.borrow_mut();
+        if cache.has_work_of(reader) {
+            cache.reown(reader, READ);
+        }
+        roots
+    }
+
+    /// Drops what operations found for no sink to hear, and the record of
+    /// who the work is reported for: the last sink asking for composed
+    /// reports left.
     pub(super) fn forget_discovered(&self) {
         self.discovered.take();
+        self.read_roots.take();
+        self.listening.set(false);
+        self.scopes.take();
+        self.targets.take();
+        self.credited.take();
+        self.follow_ups.take();
+        self.cache.borrow_mut().forget_owners();
+    }
+
+    /// Records the work queued from here on for who it is reported for,
+    /// and credits the prototypes settling it registers
+    /// ([`pcp::IndexCache::set_owner`]): a sink asking for composed reports
+    /// was installed.
+    pub(super) fn listen(&self) {
+        if !self.listening.replace(true) {
+            self.cache.borrow_mut().set_owner(Some(CARRY));
+        }
+    }
+
+    /// Sets whether settling a change composes its resynced subtrees for
+    /// the prototypes they hold ([`pcp::IndexCache::set_complete`]): on
+    /// while an installed sink asks for every one
+    /// ([`Interests::PROTOTYPES`](crate::usd::Interests::PROTOTYPES)).
+    /// Called while the composition is [idle](Self::is_idle), since
+    /// switching it off drops the walks queued.
+    pub(super) fn set_complete(&self, complete: bool) {
+        let mut cache = self.cache.borrow_mut();
+        if cache.is_complete() != complete {
+            cache.set_complete(complete);
+        }
     }
 
     /// Records `found`, what an operation outside a drain (a read, a
     /// mutation's own loads) dropped that no notice carries, for the next
     /// drain to report. Nothing is kept with no sink to tell.
     fn discover(&self, found: Vec<sdf::Path>, hooks: &dyn CompositionHooks) {
-        if hooks.delivers() {
+        if hooks.wants_objects() {
             self.discovered.borrow_mut().extend(found);
         }
     }
 
-    /// Queues `notice` naming `found`, the subtrees an operation resynced, at
-    /// `mark` ([`queue_at`](Self::queue_at)), or behind every notice queued
-    /// with none. Nothing is queued when it found nothing, or with no sink
-    /// to tell.
+    /// Keeps `roots`, prototype roots reads composed, for the next notice to
+    /// report as discoveries. Nothing is kept with no sink to tell.
+    fn keep_read(&self, roots: Vec<sdf::Path>, hooks: &dyn CompositionHooks) {
+        if hooks.wants_objects() {
+            self.read_roots.borrow_mut().extend(roots);
+        }
+    }
+
+    /// Queues what operations found ([`discover`](Self::discover)) as a
+    /// [`Cause::Found`] notice behind every notice queued.
+    fn report_discovered(&self, hooks: &dyn CompositionHooks) {
+        let found = self.discovered.take();
+        self.report(None, Cause::Found, found, self.read_roots.take(), hooks);
+    }
+
+    /// Queues the notice of `cause` naming `found`, the subtrees an
+    /// operation resynced, and `discovered`, the prototype roots reads
+    /// composed, at `mark` ([`queue_at`](Self::queue_at)), or behind every
+    /// notice queued with none. Nothing is queued when it names nothing, or
+    /// with no sink to tell.
     fn report(
         &self,
         mark: Option<usize>,
-        notice: fn(ResyncPaths) -> StageNotice,
+        cause: Cause,
         found: Vec<sdf::Path>,
+        discovered: Vec<sdf::Path>,
         hooks: &dyn CompositionHooks,
     ) {
-        if found.is_empty() || !hooks.delivers() {
+        if (found.is_empty() && discovered.is_empty()) || !hooks.wants_objects() {
             return;
         }
-        let notice = notice(ResyncPaths::from_subtrees(found));
+        let notice = StageNotice::objects(cause, found, discovered);
         match mark {
             Some(mark) => self.queue_at(mark, notice, hooks),
-            None => self.outbox.borrow_mut().push_back(Notice::Stage(notice)),
+            None => self.enqueue(Notice::Stage(None, notice)),
+        }
+    }
+
+    /// Queues `notice` behind every notice queued, but for a composed
+    /// report left empty once what no sink may hear is dropped.
+    fn enqueue(&self, notice: Notice) {
+        match notice {
+            Notice::Stage(anchor, notice) => {
+                let at = self.outbox.borrow().len();
+                self.place(at, anchor, notice);
+            }
+            notice => self.outbox.borrow_mut().push_back(notice),
+        }
+    }
+
+    /// Queues `notice`, a change to the stage no layer edit made, at position
+    /// `at` in the outbox, or at its back when `at` lies past it. `anchor` is
+    /// the generation of the commit a follow-up queues it behind. What no
+    /// sink may hear is dropped from the notice first, and a composed report
+    /// left empty is not queued. Each interpolation change behind it names
+    /// the prototype roots it names.
+    fn place(&self, at: usize, anchor: Option<u64>, mut notice: StageNotice) {
+        self.hide_private(&mut notice);
+        if notice.is_empty() {
+            return;
+        }
+        let mut outbox = self.outbox.borrow_mut();
+        let at = at.min(outbox.len());
+        name_behind(&mut outbox, at, || prototype_roots(&notice));
+        outbox.insert(at, Notice::Stage(anchor, notice));
+    }
+
+    /// Names, beside the stage namespace an interpolation change resyncs,
+    /// each prototype's: the roots registered once the transactions queued
+    /// before it are applied. A prototype no sink has been told of is
+    /// dropped as [`enqueue`](Self::enqueue) drops it. Runs in a drain,
+    /// which [`reconcile`](Self::reconcile) starts only with the cache
+    /// unborrowed and which holds no borrow of it between transactions.
+    fn name_prototypes(&self, notice: &mut StageNotice) {
+        let StageNotice::Objects(Cause::Interpolation, payload) = notice else {
+            return;
+        };
+        debug_assert!(!self.cache.is_borrowed_mut(), "a drain names the prototypes");
+        let mut subtrees = vec![sdf::Path::abs_root()];
+        subtrees.extend(self.cache.borrow().prototypes());
+        **payload = Payload::structural(subtrees);
+    }
+
+    /// Drops from `notice` the paths in the namespace of a prototype no
+    /// sink has been told of ([`pcp::IndexCache::is_private`]).
+    fn hide_private(&self, notice: &mut StageNotice) {
+        let StageNotice::Objects(_, payload) = notice else {
+            return;
+        };
+        if self.cache.is_borrowed_mut() {
+            return;
+        }
+        let cache = self.cache.borrow();
+        if cache.has_private() {
+            payload.hide(|path| cache.is_private(path));
         }
     }
 
     /// Opens a mutation's notice: queues what operations found before it
-    /// ([`discover`](Self::discover)) as a [`StageNotice::Recomposed`], and
+    /// ([`discover`](Self::discover)) as a [`Cause::Found`] notice, and
     /// returns the outbox's length, the mark its own notice goes at
     /// ([`queue_at`](Self::queue_at)).
     fn mark(&self, hooks: &dyn CompositionHooks) -> usize {
-        let found = self.discovered.take();
-        self.report(None, StageNotice::Recomposed, found, hooks);
+        self.report_discovered(hooks);
         self.outbox.borrow().len()
     }
 
@@ -1080,7 +1857,7 @@ impl StageComposition {
     /// each failed sublayer entry is demanded again, a repaired one loading
     /// and a still-broken one recording the same diagnostic. The stage's
     /// sinks hear what this resyncs, its settling included
-    /// ([`StageNotice::LoadsRetried`]), at the next delivery.
+    /// ([`Cause::LoadsRetried`]), at the next delivery.
     fn retry(&self, settled: Settled, hooks: &dyn CompositionHooks) {
         // A held store could open nothing, and the failures cleared here
         // would be retried no more.
@@ -1092,6 +1869,8 @@ impl StageComposition {
         self.layers.borrow_mut().clear_failed_loads();
         self.retries.set(self.retries.get() + 1);
         let mark = self.mark(hooks);
+        // A retry inside a drain is that snapshot's own work.
+        let scope = (settled == Settled::Required).then(|| self.open_scope(Target::Mutation));
         let mut again = self.cache.borrow_mut().drop_load_failed_indices(|_| true);
         // The sweep goes first: it retires a reclaimed stack's failure
         // diagnostics, so the requeue never demands a sublayer for a stack
@@ -1103,7 +1882,11 @@ impl StageComposition {
         // The stacks the settled prims released are swept too.
         self.reclaim_stale_stacks();
         again.extend(self.discovered.take());
-        self.report(Some(mark), StageNotice::LoadsRetried, again, hooks);
+        if let Some(owner) = scope.and_then(Scope::close) {
+            self.close_mutation(owner, &Cause::LoadsRetried, &mut again);
+        }
+        self.report(Some(mark), Cause::LoadsRetried, again, Vec::new(), hooks);
+        self.settle_follow_ups(hooks);
     }
 
     /// How many times the failed loads were retried
@@ -1116,9 +1899,15 @@ impl StageComposition {
     /// The delivering half of [`process_pending`](Self::process_pending): hand
     /// the outbox to the stage's sinks in order. A no-op while a delivery is
     /// running, which picks up what was added. A sink that panics leaves the
-    /// notices after it for the next delivery.
+    /// notices after it for the next delivery: the notice it panicked in
+    /// goes on to the sinks after it, then the rest. A transaction's composed
+    /// report is queued right behind its record as the record goes out.
+    ///
+    /// Delivers nothing while an edit or a composition read holds the
+    /// layers' store, where a sink could not edit them: the notices, and the
+    /// cursor of one a panic left part-way out, wait for a later delivery.
     fn deliver_notices(&self, hooks: &dyn CompositionHooks) {
-        if self.quiet.get() || self.delivering.replace(true) {
+        if self.quiet.get() || self.store.ensure_writable().is_err() || self.delivering.replace(true) {
             return;
         }
         // A sink can drop a layer's last handle; the layer is freed once the
@@ -1131,16 +1920,204 @@ impl StageComposition {
             // delivery: a poisoned stage delivers nothing more.
             if self.poisoned.get().is_some() {
                 self.outbox.take();
+                self.cursor.set(0);
                 break;
             }
-            let next = self.outbox.borrow_mut().pop_front();
-            match next {
-                Some(Notice::Committed(notice)) => hooks.notify(*notice),
-                Some(Notice::Aborted(generation)) => hooks.aborted(generation),
-                Some(Notice::Stage(notice)) => hooks.notify_stage(&notice),
+            let mut outbox = self.outbox.borrow_mut();
+            let (outgoing, serial) = match outbox.pop_front() {
+                // A notice going out stays queued until every sink has heard
+                // it.
+                Some(Notice::Outgoing(outgoing, serial)) => {
+                    outbox.push_front(Notice::Outgoing(outgoing.clone(), serial));
+                    (outgoing, serial)
+                }
+                Some(notice) => {
+                    let (first, then) = notice.into_outgoing().expect("a queued notice is not going out");
+                    for outgoing in then.into_iter().chain([first]) {
+                        self.serials.set(self.serials.get() + 1);
+                        outbox.push_front(Notice::Outgoing(outgoing, self.serials.get()));
+                    }
+                    continue;
+                }
                 None => break,
+            };
+            drop(outbox);
+            hooks.deliver(&outgoing, &self.cursor);
+            let mut outbox = self.outbox.borrow_mut();
+            // A sink that poisons the stage took the outbox with it. Nothing
+            // queues ahead of a notice going out, and delivery does not nest,
+            // so the cursor is this notice's until it leaves the front.
+            if matches!(outbox.front(), Some(Notice::Outgoing(_, queued)) if *queued == serial) {
+                outbox.pop_front();
+                self.cursor.set(0);
             }
         }
+    }
+
+    /// Closes the scope of a mutation of `cause`, its roots joining `found`,
+    /// what its notice reports. The work it left survives the mutation
+    /// ([`leave`](Self::leave)).
+    fn close_mutation(&self, owner: pcp::Owner, cause: &Cause, found: &mut Vec<sdf::Path>) {
+        let (roots, remaining) = self.close_scope(owner);
+        found.extend(roots);
+        if remaining {
+            self.leave(owner, Anchor::Back, cause.clone());
+        }
+    }
+
+    /// Registers every prototype the stage's population holds: a walk from
+    /// the pseudo-root into every prototype namespace it reaches
+    /// ([`register_instances`](Self::register_instances)). What its loads
+    /// drop, and the prototypes it mints, reach the stage's sinks at the
+    /// next delivery. Returns the population epoch the answer holds at.
+    pub(super) fn discover_prototypes(&self, hooks: &dyn CompositionHooks) -> Result<u64, pcp::QueryError> {
+        self.scoped_read(hooks, |found| self.register_instances(hooks, found))
+    }
+
+    /// Runs `read`, which leaves what its loads drop in the vector it is
+    /// handed, inside a scope of its own when no operation is open: what it
+    /// registers goes out with what it found, at the next delivery. A read
+    /// inside an operation is the operation's.
+    fn scoped_read<T>(&self, hooks: &dyn CompositionHooks, read: impl FnOnce(&mut Vec<sdf::Path>) -> T) -> T {
+        let outermost = self.scopes.borrow().is_empty();
+        let scope = outermost.then(|| self.open_scope(Target::Found));
+        let mut found = Vec::new();
+        let result = read(&mut found);
+        // The prototypes the read itself announced are its discoveries, and
+        // so are those the work it left registers once it settles ([`READ`]).
+        if let Some(owner) = scope.and_then(Scope::close) {
+            let (roots, remaining) = self.close_scope(owner);
+            if remaining {
+                self.cache.borrow_mut().reown(owner, READ);
+            }
+            self.keep_read(roots, hooks);
+            self.settle_follow_ups(hooks);
+        }
+        // A read delivers nothing.
+        self.discover(found, hooks);
+        result
+    }
+
+    /// Registers every instance the stage's population holds, walking from
+    /// the pseudo-root, then through each prototype namespace it reaches
+    /// for the instances nested in it. What its loads drop joins `found`.
+    /// Returns the population epoch the answer holds at.
+    ///
+    /// The walk takes the steps stage traversal takes, so mask, activeness,
+    /// and the stop at instances cannot drift from it: it reads only
+    /// populated prims, so nothing below an inactive one is composed or
+    /// loaded, and stops at each instance, whose subtree belongs to its
+    /// prototype. The stage namespace is walked before any prototype
+    /// namespace, and the namespaces in the order they were reached, so
+    /// prototypes mint in the order the walk reaches their instances.
+    ///
+    /// Each prim is one settled read, against the cache, so a prim's own
+    /// loads settle before its children are read, but the walk as a whole
+    /// does not: a demand raised late can install a layer whose invalidation
+    /// drops prototypes and child names the walk already consumed (a demanded
+    /// layer that introduces relocates, or one whose own `${VAR}` sublayer
+    /// resolves afterwards, both reach `IndexCache::invalidate_layers`). The
+    /// walk restarts whenever the population epoch moved, so its answer is
+    /// one coherent population. That terminates for the same reason the
+    /// loader's own fixpoints do: a restart means a demanded layer was
+    /// installed, and each pass settles at least one previously unsettled
+    /// target, of which there are finitely many.
+    ///
+    /// Each namespace composes ahead of its walk, a level at a time, on the
+    /// thread pool when it has threads to share them
+    /// ([`pcp::IndexCache::prefetch`]); the walk then reads what composed.
+    fn register_instances(
+        &self,
+        hooks: &dyn CompositionHooks,
+        found: &mut Vec<sdf::Path>,
+    ) -> Result<u64, pcp::QueryError> {
+        loop {
+            let epoch = self.cache.borrow().population_epoch();
+            let mut seen = sdf::PathSet::default();
+            let mut prototypes = Vec::new();
+            let mut queue = VecDeque::from([sdf::Path::abs_root()]);
+            // A prototype's namespace can hold further instances, each minting
+            // a prototype to walk in turn; `seen` bounds the fixpoint however
+            // the composition nests.
+            while let Some(root) = queue.pop_front() {
+                if tf::par::is_parallel() {
+                    self.settle_pending(hooks)?;
+                    self.read(
+                        |g, c| {
+                            c.prefetch(g, &root, pcp::Descent::POPULATED);
+                            Ok(())
+                        },
+                        hooks,
+                        found,
+                    )?;
+                }
+                self.walk_instances(root, &mut prototypes, hooks, found)?;
+                for prototype in prototypes.drain(..) {
+                    if seen.insert(prototype.clone()) {
+                        queue.push_back(prototype);
+                    }
+                }
+            }
+            if self.cache.borrow().population_epoch() == epoch {
+                return Ok(epoch);
+            }
+        }
+    }
+
+    /// [`settle`](Self::settle) when edits are queued or notices wait
+    /// outside a delivery, for a read of the walk: one a load of the walk
+    /// committed reconciles before the next prim is read, notices a held
+    /// store or a panicking sink left go out, and a read with neither does
+    /// not start a settlement round. Either way a poisoned or busy stage
+    /// fails the read, as [`settle`](Self::settle) does.
+    fn settle_pending(&self, hooks: &dyn CompositionHooks) -> Result<(), pcp::QueryError> {
+        let waiting = !(self.quiet.get() || self.delivering.get() || self.outbox.borrow().is_empty());
+        if !self.pending_is_empty() || waiting {
+            self.process_pending(hooks);
+        }
+        self.check_settled()
+    }
+
+    /// Registers every instance in the subtree at `root`, pushing the
+    /// prototype root each resolves to onto `prototypes`: one namespace of
+    /// [`register_instances`](Self::register_instances)'s walk.
+    fn walk_instances(
+        &self,
+        root: sdf::Path,
+        prototypes: &mut Vec<sdf::Path>,
+        hooks: &dyn CompositionHooks,
+        found: &mut Vec<sdf::Path>,
+    ) -> Result<(), pcp::QueryError> {
+        let mut stack = vec![root];
+        while let Some(path) = stack.pop() {
+            // One settled read per prim, straight against the cache, which
+            // reads a prototype-namespace path like any other: the discovery
+            // `Stage::resolve_prototype_path` runs for the stage's composed
+            // handles is this walk.
+            self.settle_pending(hooks)?;
+            let step = self.read(
+                |g, c| match c.prototype_of(g, &path)? {
+                    Some(prototype) => Ok(Err(prototype)),
+                    None => Ok(Ok(c.populated_children(g, &path)?)),
+                },
+                hooks,
+                found,
+            )?;
+            match step {
+                // An instance's subtree belongs to its prototype, so stop here.
+                Err(prototype) => prototypes.push(prototype),
+                // Reversed, as `traverse` does, so the walk visits children in
+                // namespace order. A prim that is not populated has none.
+                Ok(children) => {
+                    for name in children.iter().rev() {
+                        if let Ok(child) = path.append_child(name) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Classify one transaction's committed [`sdf::ChangeList`]s — one per edited
@@ -1150,14 +2127,14 @@ impl StageComposition {
     /// (tagged with the transaction's generation) for the stage's observers
     /// and sinks. The subtrees a sink hears it resync join `covered`.
     ///
-    /// [`pcp::Changes::did_change`] takes the per-layer split because
-    /// classification is layer-relative; the event instead reports the merged
-    /// record, attributed to the strongest edited layer. The group's provenance
-    /// says how the records' layer-namespace paths reach stage namespace.
+    /// [`pcp::Changes::did_change`] classifies each layer's record against
+    /// that layer, and the event carries each record as the layer committed
+    /// it. The group's provenance says how the records' layer-namespace paths
+    /// reach stage namespace.
     fn apply_change_sets(
         &self,
         group: &mut [PendingEdit],
-        covered: &mut sdf::Covering,
+        covered: &mut Covering,
         hooks: &dyn CompositionHooks,
     ) -> bool {
         let generation = group[0].generation;
@@ -1176,9 +2153,10 @@ impl StageComposition {
                 prior_default_prim: edit.prior_default_prim.clone(),
             })
             .collect();
-        // Classification collects the notice's path-sets only when a sink is
-        // listening; the invalidation half runs either way.
+        // Classification collects the notice's path-sets only when a sink asks
+        // for them; the invalidation half runs either way.
         let wants_notice = hooks.wants_notice();
+        let wants_objects = wants_notice && hooks.wants_objects();
         // A reload that changed a layer's content brings it to a new baseline
         // its undo history was not recorded against, so that history is
         // dropped, as for a layer that leaves the stage. It goes before any
@@ -1192,8 +2170,7 @@ impl StageComposition {
         if !reloaded.is_empty() {
             hooks.departed(&reloaded);
         }
-        let mut pcp_changes = match wants_notice {
-            true if matches!(provenance, Provenance::DirectLayerEdit) => pcp::Changes::reporting().with_authors(),
+        let mut pcp_changes = match wants_objects {
             true => pcp::Changes::reporting(),
             false => pcp::Changes::new(),
         };
@@ -1202,28 +2179,29 @@ impl StageComposition {
             let layers = self.layers.borrow();
             pcp_changes.did_change(&cache, &layers, &edits);
         }
-        // Snapshot the after-commit payload before `apply` consumes
-        // `pcp_changes`, and only when a sink is installed — the no-sink path
-        // stays allocation-free. The event carries both the merged change list
-        // (the union, keyed to the strongest layer) and the per-layer records
-        // ([`layer_changes`]), so a sink deriving a per-layer diff reads each
-        // layer's own record rather than mis-reading a sublayer's change against
-        // the strongest layer's data.
-        let mut payload = wants_notice.then(|| {
-            let layer_changes: Vec<(String, sdf::ChangeList)> = edits
-                .iter()
-                .map(|edit| (self.layer_identifier(edit.layer), edit.changes.clone()))
-                .collect();
-            let mut merged = sdf::ChangeList::new();
-            for edit in &edits {
-                merged.merge_from(edit.changes);
-            }
-            let layers = self.layers.borrow();
-            let is_local = |layer| layers.in_root_stack(layer);
-            Payload::new(&pcp_changes, &merged, layer_changes, &provenance, &is_local)
-        });
+        drop(edits);
+        // Take the composed report's path-sets before `apply` consumes
+        // `pcp_changes`, and only when a sink asks for them.
+        let reported = wants_objects.then(|| mem::take(&mut pcp_changes.cache.reported));
+        // The transaction record takes each layer's change list, which
+        // classification has done with.
+        let layer_changes: Vec<(sdf::LayerKey, sdf::ChangeList)> = match wants_notice {
+            true => group
+                .iter_mut()
+                .map(|edit| (self.layer_key(edit.layer), mem::take(&mut edit.changes)))
+                .collect(),
+            false => Vec::new(),
+        };
 
-        let outcome = self.update_pair(|graph, cache| pcp_changes.apply(cache, graph));
+        // The change's removals name paths in its layers' own namespaces as
+        // well as the stage's, so they queue no walk: the payload's resyncs,
+        // which are stage paths, are walked below.
+        let outcome = self.update_pair(|graph, cache| {
+            let walking = cache.set_walking(false);
+            let outcome = pcp_changes.apply(cache, graph);
+            cache.set_walking(walking);
+            outcome
+        });
         // The recompose may have demanded sublayers — a `${VAR}` entry the
         // edited variables newly select, or a just-authored literal naming an
         // unloaded layer; open them before observers read the settled stage.
@@ -1236,34 +2214,55 @@ impl StageComposition {
         // stack's composed variables — so they land on the payload here rather
         // than at the snapshot above.
         let retries_sublayers = outcome.retries_sublayers;
+        let mut payload = reported.map(|reported| {
+            let cache = self.cache.borrow();
+            Payload::finish(
+                reported,
+                outcome,
+                found,
+                |path| cache.notice_path(path),
+                |path| cache.names_at_instances(path),
+            )
+        });
         if let Some(payload) = payload.as_mut() {
-            payload.finish(outcome, found);
-        }
-
-        let Some(payload) = payload else {
-            return retries_sublayers;
-        };
-        if hooks.delivers() {
+            let mut cache = self.cache.borrow_mut();
+            if cache.has_private() {
+                payload.hide(|path| cache.is_private(path));
+            }
+            // The prims the change resynced are walked for the instances
+            // they register, those whose specs it touched included.
+            if cache.is_complete() {
+                let (subtrees, prims) = payload.walk();
+                cache.queue_resyncs(&subtrees, &prims);
+            }
+            drop(cache);
             for path in payload.covering() {
                 covered.insert(path.clone());
             }
+            // A prototype root named at any coverage, a retirement among
+            // them, is no discovery after the commit.
+            for root in payload.prototype_roots() {
+                covered.name(root.clone());
+            }
         }
-        let layer_identifier = edits
-            .first()
-            .map(|edit| self.layer_identifier(edit.layer))
-            .unwrap_or_default();
-        let notice = Box::new(CompositionNotice {
+
+        if !wants_notice {
+            return retries_sublayers;
+        }
+        let notice = Rc::new(CompositionNotice {
+            record: TxnRecord {
+                layer_changes,
+                provenance,
+                generation,
+                own,
+                replay,
+            },
             payload,
-            provenance,
-            generation,
-            own,
-            replay,
-            layer_identifier,
             footprints,
         });
         hooks.observe(&notice);
         if hooks.delivers() {
-            self.outbox.borrow_mut().push_back(Notice::Committed(notice));
+            self.enqueue(Notice::Committed(notice));
         }
         retries_sublayers
     }
@@ -1407,8 +2406,8 @@ impl StageComposition {
         // layers it names, kept as steps come and go, would not.
         let pins = LazyCell::new(|| -> HashSet<pcp::LayerId> {
             let graph = self.layers.borrow();
-            let targets = hooks.edit_target_identifiers();
-            let mut pins: HashSet<pcp::LayerId> = targets.iter().filter_map(|target| graph.id_of(target)).collect();
+            let targets = hooks.edit_target_layers();
+            let mut pins: HashSet<pcp::LayerId> = targets.iter().filter_map(|layer| layer.id_in(&graph)).collect();
             pins.extend(hooks.held_layers());
             pins
         });
@@ -1445,7 +2444,7 @@ impl StageComposition {
                 // A layer composition left that a clip still reads stays, for the
                 // clip alone.
                 let departed = graph.remove_layers(&reclaimable);
-                cache.forget_layers(unused, &departed.identifiers);
+                cache.forget_layers(unused, &departed.spellings);
                 departed
             })
         });
@@ -1547,7 +2546,7 @@ impl StageComposition {
         // The clips that failed to open on an earlier read and open now.
         let mut recovered = Vec::new();
         for identifier in clips {
-            let failure = match registry.find_or_read(identifier) {
+            let failure = match registry.find_or_read(identifier, ar::ResolverContext::empty()) {
                 Ok(Some(layer)) => {
                     if self.layers.borrow_mut().forget_load_failure(identifier) {
                         recovered.push(identifier.as_str());
@@ -1582,7 +2581,13 @@ impl StageComposition {
     /// is terminal, where a resolvable asset whose failure was `Unresolved`
     /// would be opened again every pass.
     fn unopened(&self, asset_path: &str) -> pcp::LoadFailure {
-        match self.layers.borrow().layer_registry().resolve(asset_path) {
+        match self
+            .layers
+            .borrow()
+            .layer_registry()
+            .resolver()
+            .resolve(asset_path, ar::ResolverContext::empty())
+        {
             None => pcp::LoadFailure::Unresolved,
             Some(_) => pcp::LoadFailure::Unreadable(Arc::new(sdf::layer_registry::LoadError::Unresolved {
                 asset_path: asset_path.to_owned(),
@@ -1662,7 +2667,13 @@ impl StageComposition {
     /// newly marked failed — so the caller recomposes once more; a demanded path
     /// already loaded or already known unreadable is skipped. The cached
     /// prims the loads drop or restale join `found`.
-    fn load_demanded(&self, pending: &[pcp::Demand], hooks: &dyn CompositionHooks, found: &mut Vec<sdf::Path>) -> bool {
+    fn load_demanded(
+        &self,
+        pending: &[pcp::Demand],
+        hooks: &dyn CompositionHooks,
+        found: &mut Vec<sdf::Path>,
+        mut large: Option<&mut sdf::LargeReads<'_, '_>>,
+    ) -> bool {
         if pending.is_empty() {
             return false;
         }
@@ -1670,6 +2681,40 @@ impl StageComposition {
         // One cache scope spans the pass. Every probe and load of a package
         // within it shares one open of that package.
         let _scope = ar::CacheScope::begin();
+        // The targets this pass opens are read together, ahead of the loop
+        // that opens each in turn. The read-ahead forgets what no load took
+        // when the pass ends, or when a resolver panics during the read. A
+        // large layer among them decodes on in the query's scope (`large`),
+        // and its demand is left for a later pass, so the prims that do not
+        // wait on it compose meanwhile. Which layers are left depends on what
+        // the pass demands and on their sizes.
+        let _ahead = {
+            let graph = self.layers.borrow();
+            let mut ahead = sdf::ReadAhead::new(graph.layer_registry().clone(), ar::ResolverContext::empty().clone());
+            let mut unique = HashSet::new();
+            let opened: Vec<&str> = pending
+                .iter()
+                .map(|demand| demand.asset_path.as_str())
+                .filter(|path| {
+                    graph.blocking_failure(path).is_none() && graph.composing_id(path).is_none() && unique.insert(*path)
+                })
+                .collect();
+            ahead.read(opened.iter().copied(), &|id| graph.presence(id), large.as_deref_mut());
+            ahead
+        };
+        self.open_demanded(pending, large.as_deref(), hooks, found)
+    }
+
+    /// Opens the targets `pending` demands, but those left decoding in
+    /// `large`, and mints the layer stacks the demands resolve against.
+    /// Returns whether it made progress.
+    fn open_demanded(
+        &self,
+        pending: &[pcp::Demand],
+        large: Option<&sdf::LargeReads<'_, '_>>,
+        hooks: &dyn CompositionHooks,
+        found: &mut Vec<sdf::Path>,
+    ) -> bool {
         // The layers that join the graph this pass.
         let mut joined: HashSet<pcp::LayerId> = HashSet::new();
         let mut newly_failed = false;
@@ -1684,6 +2729,9 @@ impl StageComposition {
         let mut opened_this_pass = vec![false; pending.len()];
         for (demand, opened_flag) in pending.iter().zip(&mut opened_this_pass) {
             let asset_path = demand.asset_path.as_str();
+            if large.is_some_and(|large| large.is_deferred(asset_path)) {
+                continue;
+            }
             // Whether the target needs opening, and `reload` whether it is a re-open
             // of an already-interned target reached by a new expression-variable
             // context with no contextual instance yet. A re-open (re)loads the
@@ -1715,6 +2763,7 @@ impl StageComposition {
                     let graph = self.layers.borrow();
                     graph.layer_registry().open_stack(
                         asset_path,
+                        ar::ResolverContext::empty(),
                         graph.stack_variables(demand.context),
                         reload,
                         &|_| Ok(()),
@@ -1859,7 +2908,7 @@ impl StageComposition {
                     if let Some(failure) = graph.load_failure(&identifier) {
                         if reported.insert((identifier.clone(), demand.stack, demand.parent)) {
                             let error = failure.sublayer_error(&demand.evaluated, &parent_identifier);
-                            graph.record_sublayer_error(demand.stack, error);
+                            graph.record_sublayer_failure(&demand, error);
                         }
                         continue;
                     }
@@ -1871,11 +2920,12 @@ impl StageComposition {
                 // `mark_load_failed` take a mutable one, as in `load_demanded`.
                 let opened = {
                     let graph = self.layers.borrow();
-                    graph
-                        .layer_registry()
-                        .open_sublayer_tree(&identifier, graph.stack_variables(demand.stack), &|id| {
-                            graph.presence(id)
-                        })
+                    graph.layer_registry().open_sublayer_tree(
+                        &identifier,
+                        ar::ResolverContext::empty(),
+                        graph.stack_variables(demand.stack),
+                        &|id| graph.presence(id),
+                    )
                 };
                 let failure = match opened {
                     Ok(Some(layers)) => {
@@ -1895,7 +2945,7 @@ impl StageComposition {
                     let mut graph = self.layers.borrow_mut();
                     reported.insert((identifier.clone(), demand.stack, demand.parent));
                     let error = load_failure.sublayer_error(&demand.evaluated, &parent_identifier);
-                    graph.record_sublayer_error(demand.stack, error);
+                    graph.record_sublayer_failure(&demand, error);
                     graph.mark_load_failed(&identifier, load_failure);
                 }
             }
@@ -1918,11 +2968,11 @@ impl StageComposition {
         loaded_any
     }
 
-    /// A layer's identifier read without draining, for the reconciliation
-    /// pass: a drain there would run against a part-applied snapshot.
-    /// Empty for a layer no longer in the graph.
-    fn layer_identifier(&self, id: pcp::LayerId) -> String {
-        self.layers.borrow().try_identifier(id).unwrap_or_default().to_string()
+    /// A layer named by value, read without draining, for the
+    /// reconciliation pass: a drain there would run against a part-applied
+    /// snapshot. Empty for a layer no longer in the graph.
+    fn layer_key(&self, id: pcp::LayerId) -> sdf::LayerKey {
+        self.layers.borrow().layer_key(id).unwrap_or_default()
     }
 
     /// Runs a composed query on a settled stage, driving on-demand layer
@@ -1932,14 +2982,23 @@ impl StageComposition {
         query: impl FnMut(&pcp::LayerView<'_>, &mut pcp::IndexCache) -> Result<T, pcp::QueryError>,
         hooks: &dyn CompositionHooks,
     ) -> Result<T, pcp::QueryError> {
+        self.scoped_read(hooks, |found| self.read(query, hooks, found))
+    }
+
+    /// [`query`](Self::query), leaving what its loads drop in `found`.
+    fn read<T>(
+        &self,
+        query: impl FnMut(&pcp::LayerView<'_>, &mut pcp::IndexCache) -> Result<T, pcp::QueryError>,
+        hooks: &dyn CompositionHooks,
+        found: &mut Vec<sdf::Path>,
+    ) -> Result<T, pcp::QueryError> {
         // The passes build indices through the resolver, and the loads
         // between them run it too.
         let mut query = query;
-        let mut found = Vec::new();
-        let result = self.guarded(Poisoned::Compose, || {
+        self.guarded(Poisoned::Compose, || {
             loop {
                 let evictions = self.cache.borrow().evictions();
-                let result = match self.fixpoint(&mut query, Settled::Required, hooks, &mut found) {
+                let result = match self.fixpoint(&mut query, Settled::Required, hooks, found) {
                     Ok(answer) => Ok(answer),
                     Err(Interrupted::Failed(error)) => Err(error),
                     Err(Interrupted::NewWork) => unreachable!("a settled fixpoint reconciles new work itself"),
@@ -1952,18 +3011,14 @@ impl StageComposition {
                     return result;
                 }
                 let snapshots = self.snapshots.get();
-                self.settle_work(Settled::Required, hooks, &mut found);
+                self.settle_work(Settled::Required, hooks, found);
                 // Settling reconciled edits its loads committed, which can
                 // change the answer: the query runs again.
                 if self.snapshots.get() == snapshots {
                     return result;
                 }
             }
-        });
-        // What the read's loads found reaches the stage's sinks at the next
-        // delivery: a read delivers nothing.
-        self.discover(found, hooks);
-        result
+        })
     }
 
     /// Runs `pass` to a fixpoint over on-demand layer loading.
@@ -2001,11 +3056,6 @@ impl StageComposition {
         // reallocates once warmed up.
         let mut pending: Vec<pcp::Demand> = Vec::new();
         let mut clips: Vec<String> = Vec::new();
-        // A cache scope from the first pass that demands a layer to the end
-        // of the query. The loads and the passes that follow them share one
-        // open of each package. A query that demands nothing, the usual one,
-        // begins no scope.
-        let mut scope = None;
         // A load's edit is reconciled before the next pass, so the first
         // pass is the one settledness is checked for.
         if settled == Settled::Required {
@@ -2014,55 +3064,158 @@ impl StageComposition {
         // No layer is freed, and so no sink of one runs, until the passes
         // and the loads between them are over.
         let _hold = self.store.hold();
+        let mut result = self.query_pass(&mut pass, &mut pending, &mut clips);
+        if pending.is_empty() && clips.is_empty() {
+            return result.map_err(Interrupted::Failed);
+        }
+        // The large layers the loads leave decoding, past the scope each
+        // decodes in.
+        let large = sdf::LargeLayers::default();
+        // A cache from the first pass that demands a layer to the end of the
+        // query. The loads and the passes that follow them share one open of
+        // each package. A query whose first pass demands nothing has
+        // returned above and begins no cache here; a settle pass begins one
+        // of its own for the pass.
+        let cache = ar::CacheScope::begin().handle();
         loop {
-            let result = self.query_pass(&mut pass, &mut pending, &mut clips);
-            // The pass left a reference/payload arc uncomposed, or a clip unread,
-            // pending these layers; open them and recompose. Each loader reports
-            // false once a pass neither loads a layer nor newly marks one failed,
-            // so the loop ends after an unopenable layer is marked failed and the
-            // following pass recomposes without it.
-            if pending.is_empty() && clips.is_empty() {
-                return result.map_err(Interrupted::Failed);
-            }
-            // Opening a layer adds it to the store, which a composition read or
-            // an edit of any layer of the stage's registry holds. The demands
-            // go back to the cache, for the next query to load; a clip read
-            // names its layer again.
-            if let Err(busy) = self.store.ensure_writable() {
-                self.cache.borrow_mut().swap_pending_loads(&mut pending);
-                return Err(Interrupted::Failed(busy.into()));
-            }
-            scope.get_or_insert_with(ar::CacheScope::begin);
-            let loaded = self.load_demanded(&pending, hooks, found);
-            if settled == Settled::Taken && !self.pending_is_empty() {
-                return Err(Interrupted::NewWork);
-            }
-            let clipped = self.load_clips(&clips, hooks, found);
-            if !self.pending_is_empty() {
-                match settled {
-                    Settled::Taken => return Err(Interrupted::NewWork),
-                    Settled::Required => {
-                        // Reconciled without a delivery, which the next drain
-                        // makes, and with the demands the cache's, so a sweep
-                        // keeps the stacks this read's loads minted. A store a
-                        // composition read or an edit holds keeps the edits
-                        // queued, and the read fails as `settle` would.
-                        let mut cache = self.cache.borrow_mut();
-                        cache.swap_pending_loads(&mut pending);
-                        drop(cache);
-                        let reconciled = self.reconcile(false, hooks);
+            // The loads and passes run in a scope of the thread pool the
+            // large layers decode in (`rayon::in_place_scope`). The scope
+            // closes, finishing their decodes, once the loads have nothing
+            // else to open, and the loads of the next take them. Without the
+            // `rayon` feature nothing decodes in it.
+            let passes = |mut reads: sdf::LargeReads<'_, '_>| {
+                // The query's cache, entered for the round: it is left before
+                // the pool's scope waits for its decodes, which runs other
+                // work of the pool on this thread.
+                let _cache = ar::CacheScope::begin_shared(&cache);
+                let mut result = result;
+                loop {
+                    // The pass left a reference/payload arc uncomposed, or a
+                    // clip unread, pending these layers; open them and
+                    // recompose. Each loader reports false once a pass neither
+                    // loads a layer nor newly marks one failed, so the loop
+                    // ends after an unopenable layer is marked failed and the
+                    // following pass recomposes without it.
+                    //
+                    // Opening a layer adds it to the store, which a
+                    // composition read or an edit of any layer of the stage's
+                    // registry holds. The demands go back to the cache, for
+                    // the next query to load; a clip read names its layer
+                    // again.
+                    if let Err(busy) = self.store.ensure_writable() {
                         self.cache.borrow_mut().swap_pending_loads(&mut pending);
-                        if let Err(blocked) = reconciled {
-                            return Err(Interrupted::Failed(blocked));
+                        return ControlFlow::Break(Err(Interrupted::Failed(busy.into())));
+                    }
+                    // What the loads invalidate is the work of the owners
+                    // whose settlement demanded them.
+                    let loaded = self.owning_loads(&pending, hooks, found, Some(&mut reads));
+                    if settled == Settled::Taken && !self.pending_is_empty() {
+                        return ControlFlow::Break(Err(Interrupted::NewWork));
+                    }
+                    let clipped = self.load_clips(&clips, hooks, found);
+                    if !self.pending_is_empty() {
+                        match settled {
+                            Settled::Taken => return ControlFlow::Break(Err(Interrupted::NewWork)),
+                            Settled::Required => {
+                                // Reconciled without a delivery, which the
+                                // next drain makes, and with the demands the
+                                // cache's, so a sweep keeps the stacks this
+                                // read's loads minted. A store a composition
+                                // read or an edit holds keeps the edits
+                                // queued, and the read fails as `settle`
+                                // would.
+                                self.cache.borrow_mut().swap_pending_loads(&mut pending);
+                                let reconciled = self.reconcile(false, hooks);
+                                self.cache.borrow_mut().swap_pending_loads(&mut pending);
+                                if let Err(blocked) = reconciled {
+                                    return ControlFlow::Break(Err(Interrupted::Failed(blocked)));
+                                }
+                            }
                         }
+                    } else if !(loaded || clipped) {
+                        if reads.is_waiting() {
+                            return ControlFlow::Continue(result);
+                        }
+                        return ControlFlow::Break(result.map_err(Interrupted::Failed));
+                    }
+                    pending.clear();
+                    clips.clear();
+                    result = self.query_pass(&mut pass, &mut pending, &mut clips);
+                    if pending.is_empty() && clips.is_empty() {
+                        return ControlFlow::Break(result.map_err(Interrupted::Failed));
                     }
                 }
-            } else if !(loaded || clipped) {
-                return result.map_err(Interrupted::Failed);
+            };
+            #[cfg(feature = "rayon")]
+            let flow = rayon::in_place_scope(|scope| passes(sdf::LargeReads::new(scope, &large)));
+            #[cfg(not(feature = "rayon"))]
+            let flow = passes(sdf::LargeReads::new(&large));
+            match flow {
+                ControlFlow::Break(done) => return done,
+                ControlFlow::Continue(last) => result = last,
             }
-            pending.clear();
-            clips.clear();
         }
+    }
+
+    /// Loads the targets `pending` demands ([`load_demanded`](Self::load_demanded)),
+    /// recording the work each load invalidates for the owners whose
+    /// settlement demanded its target ([`pcp::Demand::owner`]): the one, or,
+    /// for a target several demanded, a follow-up behind every notice,
+    /// whose consequences are joint. A target no owner demanded loads for
+    /// the owner current. Returns whether a load made progress. `large` is
+    /// the query's scope of large decodes.
+    fn owning_loads(
+        &self,
+        pending: &[pcp::Demand],
+        hooks: &dyn CompositionHooks,
+        found: &mut Vec<sdf::Path>,
+        mut large: Option<&mut sdf::LargeReads<'_, '_>>,
+    ) -> bool {
+        if pending.iter().all(|demand| demand.owner.is_none()) {
+            return self.load_demanded(pending, hooks, found, large);
+        }
+        // Every owner that demanded each target, then the demands of the
+        // targets the same owners demanded, loaded together.
+        let mut demanders: HashMap<(&str, pcp::LayerStackId), BTreeSet<pcp::Owner>> = HashMap::new();
+        for demand in pending {
+            let key = (demand.asset_path.as_str(), demand.context);
+            demanders.entry(key).or_default().extend(demand.owner);
+        }
+        // Consecutive demands of the same owners load together, in the
+        // order they were raised: the loads run, and the user code they run
+        // commits, in composition order.
+        let sets: Vec<&BTreeSet<pcp::Owner>> = pending
+            .iter()
+            .map(|demand| &demanders[&(demand.asset_path.as_str(), demand.context)])
+            .collect();
+        let mut loaded = false;
+        let mut start = 0;
+        let mut joints: Vec<(&BTreeSet<pcp::Owner>, pcp::Owner)> = Vec::new();
+        for owners in sets.chunk_by(|a, b| a == b) {
+            let demands = &pending[start..start + owners.len()];
+            start += owners.len();
+            let owners = owners[0];
+            let owner = match owners.len() {
+                0 => None,
+                1 => owners.first().copied(),
+                _ => {
+                    let held = joints.iter().find(|(held, _)| *held == owners).map(|(_, joint)| *joint);
+                    if held.is_none() {
+                        let cause = Cause::Settlement(Vec::new());
+                        let joint = self.new_owner(Target::FollowUp(Anchor::Back, cause));
+                        self.follow_ups.borrow_mut().push(joint);
+                        joints.push((owners, joint));
+                    }
+                    held.or(joints.last().map(|(_, joint)| *joint))
+                }
+            };
+            let previous = owner.map(|owner| self.cache.borrow_mut().set_owner(Some(owner)));
+            loaded |= self.load_demanded(demands, hooks, found, large.as_deref_mut());
+            if let Some(previous) = previous {
+                self.cache.borrow_mut().set_owner(previous);
+            }
+        }
+        loaded
     }
 
     /// Applies a muted-set mutation and recomposes when it reports a change,
@@ -2096,6 +3249,7 @@ impl StageComposition {
         self.begin_round();
         // The toggle's notice goes ahead of the edits its settling reconciles.
         let mark = self.mark(hooks);
+        let scope = self.open_scope(Target::Mutation);
         let Some((changed, mut resynced, demands)) = self.guarded(Poisoned::Compose, || {
             self.update_pair(|graph, cache| {
                 let change = mutate(graph)?;
@@ -2110,6 +3264,10 @@ impl StageComposition {
                 Some((change.changed, resynced, graph.take_sublayer_demands()))
             })
         }) else {
+            if let Some(owner) = scope.close() {
+                self.close_mutation(owner, &Cause::Settlement(Vec::new()), &mut Vec::new());
+            }
+            self.settle_follow_ups(hooks);
             return;
         };
         // An unmuted sublayer that left the graph while muted has no fanout to
@@ -2130,33 +3288,40 @@ impl StageComposition {
         // them costs no notice; `LayerGraph::recompose_for_mute` carries the
         // argument.
         self.reclaim(hooks, pcp::Reclaim::Muted);
-        found.extend(self.discovered.take());
-        if hooks.delivers() {
-            let notice = StageNotice::Muting {
-                layer: changed,
-                muted,
-                resynced: ResyncPaths::from_subtrees(found),
-            };
-            self.queue_at(mark, notice, hooks);
+        let cause = Cause::Mute {
+            layer: changed.clone(),
+            muted,
+        };
+        if let Some(owner) = scope.close() {
+            self.close_mutation(owner, &cause, &mut found);
         }
+        found.extend(self.discovered.take());
+        // The toggle is told ahead of what it recomposed, which is told
+        // only when it is anything.
+        if hooks.wants_objects() {
+            self.queue_at(mark, StageNotice::objects(cause, found, Vec::new()), hooks);
+        }
+        self.queue_at(mark, StageNotice::Muting { layer: changed, muted }, hooks);
+        self.settle_follow_ups(hooks);
     }
 
     /// Queues `notice` for the stage's sinks at `mark`, the outbox's length
     /// when the operation it reports began: ahead of the notices of edits
     /// the operation itself reconciled. Nothing is queued with no sink to
-    /// tell.
+    /// tell ([`StageNotice::reaches`]).
     fn queue_at(&self, mark: usize, notice: StageNotice, hooks: &dyn CompositionHooks) {
         // A poisoned stage dropped its outbox, and delivers nothing more.
-        if !hooks.delivers() || self.poisoned.get().is_some() {
+        if !notice.reaches(hooks) || self.poisoned.get().is_some() {
             return;
         }
         // Nothing is delivered while the operation runs, a mutation
         // ([`quiet`](Self::quiet)) or a retry inside a drain, which
         // delivers once it has reconciled, so the outbox only grew since.
-        let mut outbox = self.outbox.borrow_mut();
-        debug_assert!(mark <= outbox.len(), "the outbox was delivered past the mark");
-        let at = mark.min(outbox.len());
-        outbox.insert(at, Notice::Stage(notice));
+        debug_assert!(
+            mark <= self.outbox.borrow().len(),
+            "the outbox was delivered past the mark"
+        );
+        self.place(mark, None, notice);
     }
 
     /// Resolves the layer stack an edit target authors into, loading whatever
@@ -2188,7 +3353,7 @@ impl StageComposition {
                         Err(demand) => demand,
                     };
                     let layer = demand.asset_path.clone();
-                    if !self.load_demanded(&[demand], hooks, &mut found) {
+                    if !self.load_demanded(&[demand], hooks, &mut found, None) {
                         return Err(layer);
                     }
                 }
@@ -2330,12 +3495,19 @@ impl StageComposition {
     /// the stacks the change stranded — the deliberate mutation entry.
     ///
     /// Then tells the stage's sinks what the change means, normalized,
-    /// ahead of what its settling reconciled ([`StageNotice::LoadRules`]); a
+    /// ahead of what its settling reconciled ([`Cause::LoadRules`]); a
     /// no-op edit tells nothing, and what its settling found waits for the
     /// next drain. An unload can leave payload-target stacks unreferenced
     /// for a long stretch, so this reclaims while the seam is quiet,
     /// whenever accumulated registry churn has ripened the trigger.
-    pub(super) fn install_load_rules(&self, edit: impl FnOnce(&mut pcp::LoadRules), hooks: &dyn CompositionHooks) {
+    /// `requested` names the paths a load or unload asked for, which the
+    /// change resyncs ([`pcp::Requested`]).
+    pub(super) fn install_load_rules(
+        &self,
+        edit: impl FnOnce(&mut pcp::LoadRules),
+        requested: pcp::Requested,
+        hooks: &dyn CompositionHooks,
+    ) {
         // Drain before reading: a queued edit's notification may itself install
         // load rules, and `edit` is applied to whatever this read returns, so a
         // pre-drain snapshot would overwrite that change on the way back out.
@@ -2347,12 +3519,18 @@ impl StageComposition {
         // change overwritten by the install.
         let _quiet = self.quiet(hooks);
         self.begin_round();
+        // The change's notice goes ahead of the edits that composing for it
+        // reconciles, from its first composition on, which the change owns
+        // the work of.
+        let mark = self.mark(hooks);
+        let scope = self.open_scope(Target::Mutation);
         let mut rules = self.settled_cache().load_rules().clone();
         edit(&mut rules);
         self.compose_flipped(&rules, hooks);
-        let victims = self.swap_load_rules(rules, hooks);
-        // The change's notice goes ahead of the edits its settling reconciles.
-        let mark = self.mark(hooks);
+        let victims = self.swap_load_rules(rules, requested, hooks);
+        // What the change reports is walked for the instances it registers,
+        // the ancestors whose rule alone changed included.
+        self.cache.borrow_mut().queue_resyncs(&victims.subtrees, &victims.ruled);
         // The prims the change dropped settle before the stacks they held are
         // swept: an unloaded payload's prims are retired, and a loaded one's
         // rebuilt.
@@ -2361,18 +3539,18 @@ impl StageComposition {
             self.settle_work(Settled::Required, hooks, &mut found);
         });
         self.reclaim(hooks, pcp::Reclaim::Unused);
-        found.extend(self.discovered.take());
-        if victims.subtrees.is_empty() && victims.prims.is_empty() {
-            self.discover(found, hooks);
-        } else if hooks.delivers() {
-            let mut paths = ResyncPaths {
-                subtrees: found,
-                prims: victims.prims,
-            };
-            paths.subtrees.extend(victims.subtrees);
-            paths.normalize();
-            self.queue_at(mark, StageNotice::LoadRules(paths), hooks);
+        if let Some(owner) = scope.close() {
+            self.close_mutation(owner, &Cause::LoadRules, &mut found);
         }
+        found.extend(self.discovered.take());
+        if victims.subtrees.is_empty() && victims.ruled.is_empty() {
+            self.discover(found, hooks);
+        } else if hooks.wants_objects() {
+            found.extend(victims.subtrees);
+            let payload = Payload::load_rules(found, victims.ruled);
+            self.queue_at(mark, StageNotice::Objects(Cause::LoadRules, Box::new(payload)), hooks);
+        }
+        self.settle_follow_ups(hooks);
     }
 
     /// Composes the ancestors whose inclusion installing `rules` would flip,
@@ -2395,19 +3573,25 @@ impl StageComposition {
         );
     }
 
-    /// Installs `rules` in place of the current table, returning what it
-    /// dropped ([`pcp::RuleVictims`]).
+    /// Installs `rules` in place of the current table, with the paths
+    /// `requested` names resynced beside its diff, returning what it dropped
+    /// ([`pcp::RuleVictims`]).
     ///
     /// Drains first so the mutation recomposes against a current graph and
     /// cache, matching [`apply_mute`](Self::apply_mute). Reclaims nothing: this
     /// is also the transient swap behind the loadability walk, which must leave
     /// the payload-target stacks it composes untouched.
-    pub(super) fn swap_load_rules(&self, rules: pcp::LoadRules, hooks: &dyn CompositionHooks) -> pcp::RuleVictims {
+    pub(super) fn swap_load_rules(
+        &self,
+        rules: pcp::LoadRules,
+        requested: pcp::Requested,
+        hooks: &dyn CompositionHooks,
+    ) -> pcp::RuleVictims {
         self.process_pending(hooks);
         if !self.sound() {
             return pcp::RuleVictims::default();
         }
-        self.settled_cache_mut().set_load_rules(rules)
+        self.settled_cache_mut().set_load_rules(rules, requested)
     }
 
     /// Backstop for the settled operations: the queue being empty is necessary
@@ -2457,6 +3641,32 @@ impl StageComposition {
             !held,
             "the stage is composed by user code its composition runs (a resolver), while it is part-composed"
         );
+    }
+}
+
+/// A registration scope ([`StageComposition::open_scope`]), open while a
+/// sink listens. Its close takes its owner, for the close that reports its
+/// work; one dropped unclosed, by an early return or a panic, is abandoned
+/// ([`StageComposition::abandon`]).
+pub(super) struct Scope<'a> {
+    /// The composition the scope is on.
+    composition: &'a StageComposition,
+    /// The scope's owner, `None` once closed or when no sink listened.
+    owner: Option<pcp::Owner>,
+}
+
+impl Scope<'_> {
+    /// Takes the scope's owner for its close.
+    fn close(mut self) -> Option<pcp::Owner> {
+        self.owner.take()
+    }
+}
+
+impl Drop for Scope<'_> {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            self.composition.abandon(owner);
+        }
     }
 }
 
@@ -2552,6 +3762,55 @@ fn next_group(queue: &mut VecDeque<Pending>) -> Option<Group> {
     })
 }
 
+/// Whether `path` is a `/__Prototype_N` root, which a notice names beside
+/// the stage paths it resyncs. A property of the root is not one.
+pub(super) fn is_prototype_root(path: &sdf::Path) -> bool {
+    pcp::is_prototype_namespace(path) && path.is_root_prim() && path.is_prim()
+}
+
+/// The roots `minted` credits, each with the owner it is reported for. A
+/// root [`SILENT`] restored under its own identity is reported to no one:
+/// the temporary rules that retired it told no one either. A root it minted
+/// or made public was told to no sink, and is reported with what operations
+/// found ([`CARRY`]).
+fn credits(minted: Vec<pcp::Minted>) -> impl Iterator<Item = (sdf::Path, pcp::Owner)> {
+    minted.into_iter().filter_map(|minted| match minted.owner {
+        SILENT if minted.restored => None,
+        SILENT => Some((minted.root, CARRY)),
+        owner => Some((minted.root, owner)),
+    })
+}
+
+/// The prototype roots `notice` names a change of.
+fn prototype_roots(notice: &StageNotice) -> Vec<sdf::Path> {
+    match notice {
+        StageNotice::Objects(_, payload) => payload.prototype_roots().cloned().collect(),
+        StageNotice::EditTarget | StageNotice::Muting { .. } => Vec::new(),
+    }
+}
+
+/// Names `roots`, prototype roots a notice ahead of position `from` in the
+/// outbox tells, in each interpolation change queued from there on: it
+/// resyncs every prototype its sinks were told of
+/// ([`StageComposition::name_prototypes`]). The roots are asked for only
+/// where such a change is queued.
+fn name_behind(outbox: &mut VecDeque<Notice>, from: usize, roots: impl FnOnce() -> Vec<sdf::Path>) {
+    let interpolation =
+        |notice: &Notice| matches!(notice, Notice::Stage(_, StageNotice::Objects(Cause::Interpolation, _)));
+    if !outbox.range(from..).any(interpolation) {
+        return;
+    }
+    let roots = roots();
+    if roots.is_empty() {
+        return;
+    }
+    for notice in outbox.range_mut(from..) {
+        if let Notice::Stage(_, StageNotice::Objects(Cause::Interpolation, payload)) = notice {
+            payload.add_resynced(roots.clone());
+        }
+    }
+}
+
 /// Poisons the stage when dropped armed: a panic left the step it guards
 /// ([`StageComposition::guarded`]).
 struct Unwind<'a> {
@@ -2601,6 +3860,21 @@ mod tests {
             prior_default_prim: None,
             footprint: None,
         }
+    }
+
+    /// A read's scope ranks below every other owner in a claim, whatever
+    /// the ids.
+    #[test]
+    fn read_scope_ranks_least() {
+        let composition = composition();
+        composition.listening.set(true);
+        let read = composition.open_scope(Target::Found);
+        let edit = composition.open_scope(Target::Mutation);
+        let (read_owner, edit_owner) = (read.owner.expect("a sink listens"), edit.owner.expect("a sink listens"));
+        for ranked in [edit_owner, CARRY, SILENT] {
+            assert!(read_owner < ranked, "{read_owner:?} outranks {ranked:?}");
+        }
+        assert!(read_owner > READ, "the newer of two least owners wins");
     }
 
     /// An empty queue is settled, so the settled reads run.
@@ -2675,7 +3949,7 @@ mod tests {
             true
         }
 
-        fn notify(&self, _notice: CompositionNotice) {}
+        fn deliver(&self, _outgoing: &Outgoing, _next: &Cell<u64>) {}
     }
 
     /// `swap_load_rules` drains before installing, so a queued edit is
@@ -2685,7 +3959,7 @@ mod tests {
         let composition = composition();
         composition.record_pending(edit());
 
-        composition.swap_load_rules(pcp::LoadRules::none(), &StubHooks);
+        composition.swap_load_rules(pcp::LoadRules::none(), pcp::Requested::default(), &StubHooks);
 
         assert!(
             composition.pending_is_empty(),
@@ -2713,10 +3987,11 @@ mod tests {
             fn wants_notice(&self) -> bool {
                 true
             }
-            fn notify(&self, _notice: CompositionNotice) {
+            fn deliver(&self, outgoing: &Outgoing, _next: &Cell<u64>) {
                 // Standing in for a sink installing load rules from `after_commit`.
-                if !self.1.replace(true) {
-                    self.0.install_load_rules(|rules| *rules = pcp::LoadRules::none(), self);
+                if matches!(outgoing, Outgoing::Record(_)) && !self.1.replace(true) {
+                    self.0
+                        .install_load_rules(|rules| *rules = pcp::LoadRules::none(), pcp::Requested::default(), self);
                 }
             }
         }
@@ -2726,7 +4001,7 @@ mod tests {
         let hooks = RuleSetter(&composition, Cell::new(false));
 
         // A no-op batch: everything it installs comes from the table it read.
-        composition.install_load_rules(|_| {}, &hooks);
+        composition.install_load_rules(|_| {}, pcp::Requested::default(), &hooks);
 
         assert_eq!(
             composition
@@ -2738,7 +4013,7 @@ mod tests {
         );
     }
 
-    /// `notify` runs with no composition borrow held, so a sink may read the
+    /// `deliver` runs with no composition borrow held, so a sink may read the
     /// stage or author into it.
     #[test]
     fn notify_runs_unborrowed() {
@@ -2750,7 +4025,10 @@ mod tests {
             fn wants_notice(&self) -> bool {
                 true
             }
-            fn notify(&self, _notice: CompositionNotice) {
+            fn deliver(&self, outgoing: &Outgoing, _next: &Cell<u64>) {
+                if !matches!(outgoing, Outgoing::Record(_)) {
+                    return;
+                }
                 // A mutable borrow of each cell succeeds only while neither is
                 // borrowed.
                 let free = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -2765,7 +4043,7 @@ mod tests {
         let probe = BorrowProbe(&composition, Cell::new(false));
         composition.record_pending(edit());
         composition.process_pending(&probe);
-        assert!(probe.1.get(), "notify saw both cells free");
+        assert!(probe.1.get(), "deliver saw both cells free");
     }
 
     /// A query pass releases both borrows and hands back what it demanded, so
@@ -2785,5 +4063,97 @@ mod tests {
         assert!(demands.is_empty(), "an empty stage demands nothing");
         // Both borrows are gone, so a mutable pair is available immediately.
         composition.update_pair(|layers, _| assert_eq!(layers.len(), 0));
+    }
+
+    /// Follow-ups queued behind one commit go out in the order they were
+    /// queued, together behind its notice and ahead of the next commit's,
+    /// and behind a follow-up of it already going out.
+    #[test]
+    fn follow_ups_fifo() {
+        let committed = |generation| {
+            Notice::Committed(Rc::new(CompositionNotice {
+                record: TxnRecord {
+                    layer_changes: Vec::new(),
+                    provenance: Provenance::LocalStack,
+                    generation,
+                    own: false,
+                    replay: None,
+                },
+                payload: None,
+                footprints: Vec::new(),
+            }))
+        };
+        let follow_up = |path: &str| {
+            let path = sdf::path(path).expect("a valid path");
+            StageNotice::objects(Cause::Settlement(vec![7]), vec![path], Vec::new())
+        };
+        let named = |generation: u64, notice: &StageNotice| match notice {
+            StageNotice::Objects(_, payload) => {
+                let paths: Vec<_> = payload.paths().map(ToString::to_string).collect();
+                format!("{generation}:{}", paths.join(","))
+            }
+            _ => "other".to_owned(),
+        };
+        let order = |composition: &StageComposition| -> Vec<String> {
+            composition
+                .outbox
+                .borrow()
+                .iter()
+                .map(|notice| match notice {
+                    Notice::Committed(notice) => notice.record.generation.to_string(),
+                    Notice::Stage(Some(generation), notice) => named(*generation, notice),
+                    Notice::Outgoing(Outgoing::Stage(Some(generation), notice), _) => named(*generation, notice),
+                    _ => "other".to_owned(),
+                })
+                .collect()
+        };
+        let queued = composition();
+        queued.outbox.borrow_mut().extend([committed(7), committed(8)]);
+        queued.insert_after(Anchor::Commit(7), follow_up("/A"));
+        queued.insert_after(Anchor::Commit(7), follow_up("/B"));
+        assert_eq!(order(&queued), ["7", "7:/A", "7:/B", "8"]);
+
+        // Commit 7's record is out, and its first follow-up is going out as
+        // a sink commits 8.
+        let in_flight = composition();
+        let outgoing = Outgoing::Stage(Some(7), Rc::new(follow_up("/A")));
+        in_flight
+            .outbox
+            .borrow_mut()
+            .extend([Notice::Outgoing(outgoing, 1), committed(8)]);
+        in_flight.insert_after(Anchor::Commit(7), follow_up("/B"));
+        assert_eq!(order(&in_flight), ["7:/A", "7:/B", "8"]);
+    }
+
+    /// A notice queued at a mark ahead of an interpolation change names the
+    /// prototype roots it tells in that change.
+    #[test]
+    fn queue_at_names_roots() {
+        let root = sdf::path("/__Prototype_1").expect("a valid path");
+        let composition = composition();
+        let interpolation = StageNotice::objects(Cause::Interpolation, vec![sdf::Path::abs_root()], Vec::new());
+        composition
+            .outbox
+            .borrow_mut()
+            .push_back(Notice::Stage(None, interpolation));
+        let found = StageNotice::objects(Cause::Found, vec![root.clone()], Vec::new());
+        composition.queue_at(0, found, &StubHooks);
+
+        let outbox = composition.outbox.borrow();
+        let Some(Notice::Stage(None, StageNotice::Objects(Cause::Interpolation, payload))) = outbox.get(1) else {
+            panic!("the interpolation change stays behind the mark");
+        };
+        assert!(payload.paths().any(|path| *path == root), "the root is named");
+    }
+
+    /// A prototype root is the root prim alone: neither a property of it nor
+    /// a prim beneath it.
+    #[test]
+    fn prototype_root_spellings() -> Result<()> {
+        assert!(is_prototype_root(&sdf::path("/__Prototype_1")?));
+        for path in ["/__Prototype_1.x", "/__Prototype_1/C", "/A"] {
+            assert!(!is_prototype_root(&sdf::path(path)?), "{path}");
+        }
+        Ok(())
     }
 }

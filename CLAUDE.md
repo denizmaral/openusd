@@ -12,10 +12,12 @@ and writing USD files.
 
 ## Architecture
 
-The repository is a Cargo workspace of three crates. `crates/openusd` is the
-core library, `crates/openusd-schemas` the domain schemas layered on it, and
+The repository is a Cargo workspace. `crates/openusd` is the core library,
+`crates/openusd-schemas` the domain schemas layered on it,
 `crates/openusd-build` the schema view generator that `openusd-schemas` runs as
-a build dependency; shared package properties, dependency versions, and the
+a build dependency, `crates/openusd-mtlx` the MaterialX file format, and
+`crates/openusd-imaging` the Hydra-style scene indices over a stage;
+shared package properties, dependency versions, and the
 lint table live in the root `Cargo.toml`. Module paths in the bullets below are
 relative to a crate's `src/`.
 
@@ -39,6 +41,12 @@ source of truth for specifics.
   (`vt/stream_out.rs`, C++ `VtStreamOut`).
   `Value` is a closed enum, so it names the `sdf` value types it holds. Start
   at `vt/mod.rs`.
+
+- **`ts/`** - Time Splines (C++ `Ts`): `ts::Spline` (C++ `TsSpline`), the
+  scalar curve over time an attribute's `spline` field holds, built from
+  `ts::Knot`s. `eval.rs` is the evaluator, `regression.rs` the anti-regression
+  that shortens Bezier tangents, and `binary.rs` the encoding a `usdc` layer
+  stores. It depends on `gf`, `tf` and `vt`. Start at `ts/mod.rs`.
 
 - **`sdf/`** - Scene Description Foundations (C++ `Sdf`): the core data model.
   `AbstractData` is the unified read/write backend interface the text, binary,
@@ -67,32 +75,49 @@ source of truth for specifics.
   (`sdf/copy.rs`), and the list edits: `Spec::edit_list` rewrites a list-op
   field, and `PathListEdit` (C++ `SdfPathEditorProxy`) edits a spec's path
   lists anchored at its prim, a property's targets or connections and a
-  prim's inherits or specializes. Start at `sdf/mod.rs`.
+  prim's inherits or specializes. The built-in file formats sit under it as
+  the three submodules below, with `UsdFileFormat` (C++ `SdfUsdFileFormat`,
+  `sdf/usd_format.rs`) for a `.usd` layer in either encoding. Start at
+  `sdf/mod.rs`.
 
-- **`usda/`** - Text format `.usda`: logos lexer + recursive-descent parser.
-  `Parser` builds the scene hierarchy over a `Cursor` (one-token lookahead and
-  the span bookkeeping behind `ParseError`'s line/column diagnostics),
-  delegating value decoding to the free functions in `types`; `TextWriter`
-  emits.
+- **`sdf/usda/`** - Text format `.usda`: logos lexer + recursive-descent
+  parser. `Parser` builds the scene hierarchy over a `Cursor` (one-token
+  lookahead and the span bookkeeping behind `ParseError`'s line/column
+  diagnostics), delegating value decoding to the free functions in `types`;
+  `TextWriter` emits.
 
-- **`usdc/`** - Binary crate format `.usdc` (compressed). `CrateData` /
+- **`sdf/usdc/`** - Binary crate format `.usdc` (compressed). `CrateData` /
   `CrateWriter`.
 
-- **`usdz/`** - ZIP-based `.usdz` package. `Archive` / `ArchiveWriter`.
+- **`sdf/usdz/`** - ZIP-based `.usdz` package. `Archive` / `ArchiveWriter`.
 
 - **`ar/`** - Asset Resolution (C++ `Ar`): the `Resolver` trait maps `@...@`
   asset paths to physical locations; `DefaultResolver` searches the filesystem.
+  `Dispatcher` (C++ `ArDispatchingResolver`) is the resolver a registry and
+  its layers hold: it routes a path by its URI scheme to the scheme resolver
+  declaring it, else to the primary resolver, and serves package-relative
+  paths above them through a `PackageResolver` per package format
+  (`sdf::usdz::UsdzResolver` for usdz), which a package format brings
+  (`sdf::FileFormat::package_resolver`).
+  `ResolverContext` (C++ `ArResolverContext`) is the state, one object per
+  type, a consumer resolves under, passed to `resolve` and
+  `create_identifier`; `ResolverView` pairs a resolver with one.
   `CacheScope` (C++ `ArResolverScopedCache`) is the span, on one thread, over
   which opened packages are kept.
   `UdimPath` (C++ `UsdShadeUdimUtils`) is a texture path standing for a set of
   tiles, with the tiles a resolver finds for it.
+  Start at `ar/mod.rs` (the `Resolver` trait and `ResolvedPath`); each type
+  above has a file of its own (`asset.rs`, `dispatcher.rs`, `package.rs`,
+  `context.rs`, `cache.rs`, `default_resolver.rs`, `file_uri.rs` for
+  `FileResolver` and the `file` URI rules, `udim.rs`).
 
 - **`pcp/`** - Prim Cache Population, the composition engine (C++ `Pcp`):
   LIVERPS strength ordering across layers, kept a pure function of `(graph,
   context, cached indices)` so it stays parallelizable. Composition drives layer
   loading: a reference/payload target opens on first use and the demand travels
-  out through `BuildOutput` to the stage's load barrier. A build reads layer
-  content through `LayerView`, the graph with one borrow of its layers' store.
+  out through `BuildOutput` to the stage's load barrier. A query reads layer
+  content through `LayerView`, the graph with one borrow of its layers' store,
+  and a build through the `LayerRead` it lends, which threads share.
   Start at `pcp/mod.rs` — it has the LIVERPS overview and a per-file structure
   table.
 
@@ -123,7 +148,7 @@ source of truth for specifics.
   the layer graph, index cache, and pending-edit queue, and the operations over
   them — reconciliation, the composed-query/load fixpoint, demand loading,
   interning, muting, load rules, construction — calling back to `Stage` through
-  `CompositionHooks`). Start at `usd/stage.rs`. Public users import modules
+  `CompositionHooks`). Start at `usd/stage/mod.rs`. Public users import modules
   (`use openusd::{sdf, usd};`); the only root-level re-exports are
   `openusd::Error` and `openusd::Result` (`src/error.rs`), the crate-wide error
   enum every module error nests into. A `#[macro_export]` macro necessarily
@@ -157,6 +182,22 @@ source of truth for specifics.
   stage, and emits the Rust views and token tables the schema crate
   includes (`load` → `resolve` → `validate` → `emit`; start at its `lib.rs`).
   Its golden tests under `tests/` regenerate with `UPDATE_EXPECTED=1`.
+
+- **`openusd-mtlx`** - A separate crate (`crates/openusd-mtlx`): the read-only
+  `.mtlx` file format (C++ `usdMtlx`), which a stage reads once its builder is
+  given `openusd_mtlx::MTLX` (`usd::StageBuilder::format`). It depends on
+  `openusd`, so the core never references it. It embeds MaterialX's nodedef
+  libraries under `libraries/` (Apache-2.0); its goldens under
+  `tests/expected/` regenerate with `UPDATE_EXPECTED=1`.
+
+- **`openusd-imaging`** - A separate crate (`crates/openusd-imaging`): scene
+  indices over a stage, as C++ Hydra 2.0 and UsdImaging build them. It depends
+  on `openusd`, so the core never references it. `hd/` is Hydra's core (C++
+  `Hd`): the `hd::SceneIndex` contract and its `hd::Observer`, the data
+  sources a prim's data is read through (`hd::DataSource`, `hd::Overlay`),
+  `hd::Locator`s naming that data, and the schema views and tokens. Its
+  handles are `Rc`, so a scene index stays on the thread that owns it. See the
+  table in its README.
 
 - **`kind`** - Kinds (C++ `Kind`): `kind::Registry` (C++ `KindRegistry`) is
   the table of known kinds and their base kinds, holding the built-in model
@@ -211,20 +252,38 @@ cargo deny check
 cargo run -p openusd --example dump_usdc -- path/to/file.usd
 ```
 
-## ROADMAP.md Style
+## Feature Tracking Style
 
-Keep `ROADMAP.md` rows concise. Each Notes cell should cover three things only:
+`COMPLIANCE.md` tracks the core specification alone, section by section.
+Everything else is tracked in the README of the crate that implements it, and
+`COMPLIANCE.md` only links to those READMEs:
+
+- `crates/openusd/README.md`: the "Beyond the core specification" table, the
+  C++ SDK features of the core crate that the specification does not cover.
+- `crates/openusd-schemas/README.md`: the Schema families table, one row per
+  feature. A schema family never gets a row in `COMPLIANCE.md`.
+- `crates/openusd-mtlx/README.md`: the "What it reads", "What it does not
+  read yet" and "Differences from `usdMtlx`" lists.
+- `crates/openusd-imaging/README.md`: the "What it has" table.
+
+A change outside the core specification updates the README, not
+`COMPLIANCE.md`.
+
+Keep rows and list items laconic and readable at a glance. Each Notes cell
+should cover three things only:
 
 1. Whether it is done — the status emoji in the Status column handles this;
    the Notes cell does not need to restate it.
-2. What to read — name the key types or traits a reader would look for
-   (e.g. `sdf::ChangeList`, `usd::NamespaceEditor`). Do not describe what
-   those types do; their own doc comments are the source of truth.
+2. What is supported — the major features, in a sentence or two of plain
+   words, with the one or two entry-point types a reader would start from
+   (e.g. `usd::NamespaceEditor`). Do not inventory types or describe what they
+   do; their own doc comments are the source of truth.
 3. What is remaining — a short `Remaining — X; Y` clause, or a `Remaining:`
    bullet list when there are several distinct items, for anything materially
    incomplete. Drop it once nothing is left.
 
-Avoid enumerating every method, variant, or edge case handled. If the
+Avoid enumerating every type, method, variant, or edge case handled. A cell
+that needs a third line of supported features is listing too much. If the
 implementation is complete and unremarkable, a one-line entry is fine.
 
 ## Planning New Features
@@ -268,8 +327,6 @@ When implementing a new feature from the spec:
   gap that needs its own planning, or for one whose fix diverges
   significantly from the work currently planned. Name the missing
   generalization in it. A `TODO` never stands in for a fix that fits in the current change.
-  `TODO(rayon)` / `TODO(perf)` markers for performance seams are separate
-  (see Code Quality).
 
 ## Code Quality
 
@@ -286,7 +343,9 @@ When implementing a new feature from the spec:
   discovers (errors, demanded-but-unloaded layers) travels out through its
   return value (`BuildOutput`), not a shared mutable cell. Accumulate such
   results in an owned field and merge them up; the cache holds the deferred list
-  as a plain `Vec` it mutates through `&mut self`
+  as a plain `Vec` it mutates through `&mut self`. Resolver-owned scoped caches
+  (`ar::Dispatcher`'s answers under an `ar::CacheScope`) are the exception, as
+  C++ `ArResolverScopedCache` is: builds may read and fill them
 - Order a file top-down by importance so the first thing a reader sees is the
   main type, not a helper: the primary type definition (and the structs it
   depends on) first, then its `impl` blocks, then free-standing helper
@@ -324,10 +383,6 @@ When implementing a new feature from the spec:
   for deferred work, name the missing feature in a `TODO`
 - Wrap prose at 80 characters — Markdown, plans, design write-ups, and
   doc-comment text; Rust code still follows rustfmt (120)
-- Mark performance/parallelism opportunities with a `TODO(rayon)` (or
-  `TODO(perf)`) comment in new code and when refactoring existing code, instead
-  of optimizing prematurely; say what is independent or parallelizable so the
-  seam is actionable later
 - Prefer laconic names. Pick the shortest name that reads clearly beside its
   siblings, and cite the C++ counterpart in the doc comment; a C++ name is not
   transliterated into the identifier (`PointInstancer::mask_at` for C++
@@ -363,17 +418,63 @@ When implementing a new feature from the spec:
 - Don't add "Generated with Claude Code" or "Co-Authored-By: Claude" to commits,
   PRs, or release notes
 
+## Performance
+
+The crate aims to match or beat C++ OpenUSD on open, traversal and edit time
+and on memory. A change must not make any of them worse, and a PR under
+review is held to the same bar.
+
+- A change to a hot path, or an optimization anywhere, is measured against
+  `main` before it lands, with the figures in its commit message (or the PR
+  report). The hot paths are layer reading (`sdf/usda`, `sdf/usdc`,
+  `sdf/usdz`), asset resolution, `pcp` composition, value resolution, stage
+  traversal and population, and change processing.
+- Measure with the `rayon` feature at one thread and at eight
+  (`RAYON_NUM_THREADS`), and without the feature. A parallel gain never pays
+  for a single-thread loss. A parallel build gives the serial build's result:
+  the same output in the same order, whatever the thread count.
+- A slowdown or memory growth beyond run-to-run noise is a finding to fix,
+  like a bug. When a correctness fix has a cost that can't be avoided, show
+  the figures and ask the user.
+- Read a hot-path diff for what it adds per prim, per layer or per value: an
+  allocation, a clone, a lock, a scan inside a loop, a serial step inside a
+  parallel walk.
+- Work that is independent (sibling prims, layers, prototypes, the items of a
+  batch) runs on the thread pool when it is written or refactored: through
+  `tf::par` in the core, and through a `rayon` feature of its own in another
+  crate. A `TODO(rayon)` or `TODO(perf)` is left only for a seam too large for
+  the change, under the gap rule in Code Standards. An existing marker in code
+  the change touches is fixed, or dropped when it measures negligible.
+
+Benchmarks run on a release build. Time with `--mmap --no-heap`, taking the
+median of three runs; read heap figures from one run without `--no-heap`.
+Measure `main` once and reuse its figures, and rerun the branch only after its
+hot-path code changes.
+
+```bash
+cargo run --release -p openusd --features rayon,mmap --example open_bench -- --mmap --no-heap <root>
+cargo run --release -p openusd --features rayon --example edit_bench -- [cascade|undo|clips|reclaim]...
+```
+
+Run the `open_bench` phases and `edit_bench` scenarios the change touches:
+`--no-arrays` or `--until <phase>` skip what it does not, and `--proxies`,
+`--edit` and `--mute` add the instance-proxy traversal, an edit and a mute.
+The scenes are the public production scenes ALab, Moana Island and Caldera,
+from wherever the local machine keeps them.
+
 ## Testing
 
 Integration tests live in each crate's `tests/` directory and read fixture
-files from its `fixtures/`. Four suites in the core crate are compliance
+files from its `fixtures/`. Five suites in the core crate are compliance
 checks against external references: `composition.rs` regenerates the vendor
 `pcp.txt` composition dumps byte-for-byte, `text_format.rs` compares parsed
 `.usda` files with the Python reference implementation's output,
 `text_writer_baselines.rs` writes C++ `testSdfParsing` baselines back
-byte-for-byte, and `flatten_baselines.rs` flattens the C++ `testUsdFlatten2`
+byte-for-byte, `flatten_baselines.rs` flattens the C++ `testUsdFlatten2`
 and `testUsdValueClips` cases, and cases of its own, into the text C++ wrote
-for them. The `openusd-build` goldens under its `tests/` regenerate with
+for them, and `spline_eval.rs` evaluates the splines of the C++
+`testTsSplineSampling` baseline at the points C++ sampled on them. The
+`openusd-build` goldens under its `tests/` regenerate with
 `UPDATE_EXPECTED=1`.
 
 Prefer using USD assets from `vendor/usd-wg-assets/` for test fixtures when a
@@ -415,6 +516,8 @@ Key external dependencies:
 - `half` - 16-bit floating point support (re-exported as `f16`)
 - `logos` - Lexer generator for USDA tokenization
 - `lz4_flex` - Compression for binary format
+- `rayon` (optional, `rayon` feature) - The thread pool sibling prims compose
+  on during a stage traversal
 - `memmap2` (optional, `mmap` feature) - Read-only file mappings a resolver
   opts into with `ar::DefaultResolver::map_files`
 - `num-traits` - Numeric traits

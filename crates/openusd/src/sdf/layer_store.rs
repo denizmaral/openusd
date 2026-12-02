@@ -12,7 +12,7 @@
 //! Each slot holds its layer behind an `Rc`, which a [`LayerGuard`] shares to
 //! lend that one layer without holding the arena borrowed.
 
-use std::cell::{BorrowMutError, Cell, Ref, RefCell, RefMut};
+use std::cell::{BorrowMutError, Cell, OnceCell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -21,15 +21,16 @@ use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::rc::{Rc, Weak};
 use std::slice;
+use std::sync::Arc;
 use std::thread;
 
 use crate::ar;
 
 use super::commit::{Committed, Dispatch, Subscriber, TxnContext};
-use super::layer::{Due, Reload};
+use super::layer::{Content, Due, Reload};
 use super::{
-    AuthoringError, DataError, EditError, ExportError, Layer, LayerEdit, LayerRegistry, LayerSink, LayerSinkId,
-    Listing, PackageFiles, ReadListing, TargetLayer, dry_run_layers, edit_layers, held_packages, sink,
+    AuthoringError, DataError, EditError, ExportError, Layer, LayerEdit, LayerSink, LayerSinkId, Listing, ReadListing,
+    TargetLayer, dry_run_layers, edit_layers, held_packages, sink,
 };
 
 /// A failure to read, edit or add a layer of a
@@ -47,12 +48,26 @@ pub enum LayerError {
     #[error("the layer or its registry is in use by a borrow or an edit")]
     Busy,
 
-    /// A layer with this identifier is already open in the registry, which
-    /// holds one layer per identifier.
+    /// A layer that takes this identifier is already open in the registry:
+    /// one found by it under the context the layer was read under, or for a
+    /// layer read from no asset under any context, or one read from its
+    /// file.
     #[error("a layer with identifier {identifier} is already open in this registry")]
     Duplicate {
         /// The identifier both layers carry.
         identifier: String,
+    },
+
+    /// The registry's resolver spells the layer's identifier otherwise, so
+    /// the layer would be held under a name no lookup of it finds: a layer
+    /// opened at a `file` URI through [`ar::FileResolver`] has a URI the
+    /// [`ar::DefaultResolver`] reads as the path it names.
+    #[error("layer {identifier} is named {named} in this registry")]
+    Misnamed {
+        /// The layer's identifier.
+        identifier: String,
+        /// The identifier as the registry's resolver spells it.
+        named: String,
     },
 
     /// One edit named the same layer twice.
@@ -133,6 +148,10 @@ pub(crate) struct LayerStore {
     /// The slots, borrowed whole by every edit and every
     /// [`StoreRead`], and briefly to add, find or lend a layer.
     slots: RefCell<Slots>,
+    /// The contexts that bind each identifier to a live slot, kept apart
+    /// from [`slots`](Self::slots), so a lookup records a binding while a
+    /// composition read borrows the slots.
+    bound: RefCell<Bindings>,
     /// Slots whose last handle has dropped, waiting for a
     /// [`sweep`](Self::sweep) to free them. Pushed by a handle's drop, which
     /// never borrows [`slots`](Self::slots).
@@ -153,30 +172,115 @@ pub(crate) struct LayerStore {
 struct Slots {
     /// Every slot ever filled, live or free.
     slots: Vec<Slot>,
+    /// The content of each filled slot's layer, at the slot's index.
+    contents: Contents,
     /// Indexes of free slots, reused before the arena grows.
     free: Vec<u32>,
-    /// Live slots by layer identifier.
-    by_identifier: HashMap<String, u32>,
+    /// The slots of the layers read from no asset, by identifier, found under
+    /// every context: an anonymous layer, or one built in memory.
+    unread: HashMap<String, u32>,
     /// Live slots by the real path of a layer read from an asset.
     by_real_path: HashMap<String, u32>,
     /// What each package a live layer was read from holds, by package path,
     /// a nested package by its own packaged path. A package is held while
     /// any live layer lies in it.
-    packages: HashMap<String, HeldPackage>,
+    packages: Packages,
+}
+
+/// The slots of the layers read from an asset, by identifier, each under
+/// the contexts that bound the identifier to it: the one the layer was read
+/// under, and each that found it by location when asking for that
+/// identifier. Several layers may share an identifier, one per context.
+#[derive(Default)]
+struct Bindings(HashMap<String, Vec<Binding>>);
+
+/// A context and the slot it binds an identifier to.
+type Binding = (ar::ResolverContext, u32);
+
+/// The content of each layer a store holds, by slot: what a read on another
+/// thread borrows, where the slots themselves stay on the thread that owns
+/// them. A layer an edit holds has no content here until the edit ends.
+#[derive(Default)]
+pub(crate) struct Contents(Vec<Option<Arc<Content>>>);
+
+impl Contents {
+    /// The content of the layer in the slot `key` names. Panics for a slot
+    /// that holds no layer, or one an edit holds.
+    pub(crate) fn get(&self, key: SlotKey) -> &Content {
+        self.0[key.index as usize]
+            .as_deref()
+            .expect("a read finds the content of every layer its store holds")
+    }
+}
+
+/// The slots an edit borrows, with the layers it takes. Dropped, it lends
+/// those layers' content to the reads that follow, whether the edit returned
+/// or unwound.
+struct Edited<'a> {
+    /// The borrow of the slots.
+    slots: RefMut<'a, Slots>,
+    /// The slots of the layers the edit takes.
+    keys: &'a [SlotKey],
+}
+
+impl<'a> Edited<'a> {
+    /// Borrows `slots` for an edit that takes the layers in `keys`, whose
+    /// content stops being lent to reads until the edit ends.
+    fn new(mut slots: RefMut<'a, Slots>, keys: &'a [SlotKey]) -> Self {
+        for &key in keys {
+            slots.withhold(key);
+        }
+        Self { slots, keys }
+    }
+}
+
+impl Drop for Edited<'_> {
+    fn drop(&mut self) {
+        for &key in self.keys {
+            self.slots.lend(key);
+        }
+    }
 }
 
 /// A package's listing and the slots of the layers that hold it.
 pub(crate) struct HeldPackage {
     /// What the package holds, `None` while no listing of it has succeeded.
-    files: Option<Rc<PackageFiles>>,
+    files: Option<Arc<ar::PackageFiles>>,
     /// The filled slots whose layers hold the package, live or awaiting a
     /// sweep.
     layers: Vec<u32>,
 }
 
+/// What each package a store's layers were read from holds, by package
+/// path.
+type Packages = HashMap<String, HeldPackage>;
+
+/// The packages a [`StoreRead`] finds a live layer holding, for reads on
+/// other threads. The handles stay on the thread that owns the store, so
+/// the layers that are dead are those whose slots the read recorded dead
+/// when it lent them.
+#[derive(Clone, Copy)]
+pub(crate) struct LivePackages<'a> {
+    /// Every package a filled slot's layer holds.
+    packages: &'a Packages,
+    /// The slots whose layers are dead, awaiting a sweep, in order.
+    dead: &'a [u32],
+}
+
+impl<'a> LivePackages<'a> {
+    /// The package `package`, while a live layer holds it.
+    pub(crate) fn get(&self, package: &str) -> Option<&'a HeldPackage> {
+        let held = self.packages.get(package)?;
+        held.layers
+            .iter()
+            .any(|index| self.dead.binary_search(index).is_err())
+            .then_some(held)
+    }
+}
+
 /// The packages a layer holds, each with its listing where one was read
 /// ([`held_packages`]).
-pub(crate) type PackageListings = Vec<(String, Option<Rc<PackageFiles>>)>;
+pub(crate) type PackageListings = Vec<(String, Option<Arc<ar::PackageFiles>>)>;
 
 /// One arena slot: the epoch it is in, and its layer while it is filled.
 #[derive(Default)]
@@ -291,6 +395,18 @@ pub struct LayerHandle {
     store: Rc<LayerStore>,
 }
 
+/// A layer named by value: its identifier, which opens it, and its location,
+/// which tells it apart from another layer sharing the identifier (two
+/// resolver contexts can read one identifier to two files).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LayerKey {
+    /// The layer's canonical identifier.
+    pub identifier: String,
+    /// Where the layer was read from, or the identifier of an anonymous
+    /// layer.
+    pub location: String,
+}
+
 impl LayerHandle {
     /// The layer's identifier.
     pub fn identifier(&self) -> &str {
@@ -307,7 +423,25 @@ impl LayerHandle {
     /// for an anonymous layer. Fixed with the identifier, so it reads no
     /// content and never fails.
     pub fn resolved_path(&self) -> Option<&str> {
-        self.token.anchor.as_deref().and_then(|path| path.to_str())
+        self.token.anchor.as_ref().map(ar::ResolvedPath::as_str)
+    }
+
+    /// Where the layer was read from, or the identifier of an anonymous
+    /// layer: what tells it apart from every other layer the store holds,
+    /// two sharing an identifier under two resolver contexts included.
+    pub(crate) fn location(&self) -> &str {
+        self.resolved_path().unwrap_or(self.identifier())
+    }
+
+    /// Which layer the store finds by `identifier` under `context`
+    /// ([`LayerStore::find`]): `Some(true)` for this one, `Some(false)` for
+    /// another, `None` for none. Fails with [`LayerError::Busy`] inside an
+    /// edit of the store.
+    pub(crate) fn found_by(&self, identifier: &str, context: &ar::ResolverContext) -> Result<Option<bool>, LayerError> {
+        let slots = self.store.slots.try_borrow().map_err(|_| LayerError::Busy)?;
+        // A held handle keeps its slot filled with its layer.
+        let found = slots.find(&self.store.bound.borrow(), identifier, context, None);
+        Ok(found.map(|index| index == self.token.key.index))
     }
 
     /// Whether the layer is anonymous (see [`Layer::is_anonymous`]). Reads
@@ -449,10 +583,7 @@ impl LayerHandle {
         {
             let read = store.read()?;
             for handle in &unique {
-                let layer = read.layer(handle);
-                if let Some(resolver) = layer.resolver() {
-                    LayerRegistry::forget_packages(resolver.as_ref(), layer.real_path());
-                }
+                read.layer(handle).forget_packages();
             }
             for handle in unique {
                 let step = match read.layer(handle).reload_due(force) {
@@ -541,6 +672,7 @@ impl LayerHandle {
                     if member.step.is_some() || !rewritten || told || layer.is_dirty() {
                         continue;
                     }
+                    layer.forget_packages();
                     match layer.reload_due(true) {
                         Ok(due) => member.step = due.map(Step::Due),
                         Err(error) if member.asked => failed.push((at, error)),
@@ -691,12 +823,24 @@ impl LayerHandle {
         })
     }
 
+    /// The slot of the store that holds the layer.
+    pub(crate) fn key(&self) -> SlotKey {
+        self.token.key
+    }
+
     /// Run `f` on the layer with the registry borrowed mutably. Fails with
     /// [`LayerError::Busy`] while the layer is borrowed, and from inside a
     /// composition read or an edit on the same registry.
     fn with_layer_mut<R>(&self, f: impl FnOnce(&mut Layer) -> R) -> Result<R, LayerError> {
-        self.with_entry_mut(|entry| Rc::get_mut(&mut entry.layer).map(f))?
-            .ok_or(LayerError::Busy)
+        let keys = [self.token.key];
+        let result = {
+            let slots = self.store.slots_mut().map_err(|_| LayerError::Busy)?;
+            let mut edited = Edited::new(slots, &keys);
+            let entry = edited.slots.entry_mut(keys[0]).expect("a handle keeps its slot filled");
+            Rc::get_mut(&mut entry.layer).map(f)
+        };
+        self.store.sweep_dead();
+        result.ok_or(LayerError::Busy)
     }
 
     /// Run `f` on the layer's slot entry with the registry borrowed mutably,
@@ -803,25 +947,63 @@ pub(crate) struct StoreRead<'a> {
     slots: Option<Ref<'a, Slots>>,
     /// The store the borrow is of.
     store: &'a LayerStore,
+    /// The slots whose last handle had dropped when the read first lent its
+    /// [`packages`](Self::packages), while any are held, in order. A handle
+    /// that drops after that counts as live until the next read: a
+    /// composition pass takes a read of its own.
+    dead: OnceCell<Vec<u32>>,
 }
 
 impl StoreRead<'_> {
+    /// The slots the read borrows.
+    fn slots(&self) -> &Slots {
+        self.slots.as_ref().expect("a read holds its borrow until it drops")
+    }
+
+    /// The content of every layer the store holds, for a read to share
+    /// with other threads.
+    pub(crate) fn contents(&self) -> &Contents {
+        &self.slots().contents
+    }
+
+    /// The packages the store's live layers were read from, for a read to
+    /// share with other threads.
+    pub(crate) fn packages(&self) -> LivePackages<'_> {
+        let packages = &self.slots().packages;
+        if packages.is_empty() {
+            return LivePackages { packages, dead: &[] };
+        }
+        LivePackages {
+            packages,
+            dead: self.dead.get_or_init(|| {
+                let mut dead: Vec<u32> = self.store.dead.borrow().iter().map(|key| key.index).collect();
+                dead.sort_unstable();
+                dead
+            }),
+        }
+    }
+
     /// The layer `handle` names. The handle belongs to this store.
     pub(crate) fn layer(&self, handle: &LayerHandle) -> &Layer {
         &self
-            .slots
-            .as_ref()
-            .expect("a read holds its borrow until it drops")
+            .slots()
             .entry(handle.token.key)
             .expect("a handle keeps its slot filled in its own store")
             .layer
     }
 
-    /// The live layer whose identifier is `identifier`, or, with `real_path`,
-    /// the one read from that location.
-    pub(crate) fn find(&self, identifier: &str, real_path: Option<&str>) -> Option<&Layer> {
-        let slots = self.slots.as_ref().expect("a read holds its borrow until it drops");
-        let entry = slots.slots[slots.find(identifier, real_path)? as usize]
+    /// The live layer `identifier` names under `context`
+    /// ([`LayerStore::find`]), or, with `real_path`, the one read from that
+    /// location.
+    pub(crate) fn find(
+        &self,
+        identifier: &str,
+        context: &ar::ResolverContext,
+        real_path: Option<&str>,
+    ) -> Option<&Layer> {
+        let slots = self.slots();
+        let bound = self.store.bound.borrow();
+        let entry = slots.slots[slots.find(&bound, identifier, context, real_path)? as usize]
             .entry
             .as_ref()?;
         Some(&entry.layer)
@@ -830,9 +1012,7 @@ impl StoreRead<'_> {
     /// The packages the layer `handle` names holds ([`held_packages`]).
     pub(crate) fn held_by(&self, handle: &LayerHandle) -> &[String] {
         &self
-            .slots
-            .as_ref()
-            .expect("a read holds its borrow until it drops")
+            .slots()
             .entry(handle.token.key)
             .expect("a handle keeps its slot filled in its own store")
             .packages
@@ -841,7 +1021,7 @@ impl StoreRead<'_> {
     /// Every package the store holds that is one of `outermost` or lies in
     /// one of them.
     fn packages_within(&self, outermost: &HashSet<String>) -> Vec<String> {
-        let slots = self.slots.as_ref().expect("a read holds its borrow until it drops");
+        let slots = self.slots();
         slots
             .packages
             .keys()
@@ -852,7 +1032,7 @@ impl StoreRead<'_> {
 
     /// The token of each live layer that holds one of `packages`.
     fn holders(&self, packages: &HashSet<String>) -> Vec<Rc<SlotToken>> {
-        let slots = self.slots.as_ref().expect("a read holds its borrow until it drops");
+        let slots = self.slots();
         let mut seen = HashSet::new();
         packages
             .iter()
@@ -865,10 +1045,7 @@ impl StoreRead<'_> {
 
     /// The package `package`, while a live layer holds it.
     pub(crate) fn package(&self, package: &str) -> Option<&HeldPackage> {
-        self.slots
-            .as_ref()
-            .expect("a read holds its borrow until it drops")
-            .package(package)
+        self.packages().get(package)
     }
 }
 
@@ -891,27 +1068,56 @@ impl LayerStore {
         Ok(StoreRead {
             slots: Some(slots),
             store: self,
+            dead: OnceCell::new(),
         })
     }
 
-    /// A handle to the live layer whose identifier is `identifier`, or, with
-    /// `real_path`, the one read from that location.
+    /// A handle to the live layer `identifier` names under `context`: one
+    /// read from no asset under that identifier, or else the one `context`
+    /// binds it to. With `real_path`, failing those, the one read from that
+    /// location.
     pub(crate) fn find(
         self: &Rc<Self>,
         identifier: &str,
+        context: &ar::ResolverContext,
         real_path: Option<&str>,
     ) -> Result<Option<LayerHandle>, LayerError> {
         let slots = self.slots.try_borrow().map_err(|_| LayerError::Busy)?;
-        Ok(slots
-            .find(identifier, real_path)
-            .and_then(|index| self.live(&slots, index)))
+        let index = slots.find(&self.bound.borrow(), identifier, context, real_path);
+        Ok(index.and_then(|index| self.live(&slots, index)))
+    }
+
+    /// A handle to the live layer read from `real_path`.
+    pub(crate) fn read_from(self: &Rc<Self>, real_path: &str) -> Result<Option<LayerHandle>, LayerError> {
+        let slots = self.slots.try_borrow().map_err(|_| LayerError::Busy)?;
+        Ok(slots.read_from(real_path).and_then(|index| self.live(&slots, index)))
+    }
+
+    /// Binds the identifier of the layer `handle` names to it under
+    /// `context`, so a [`find`](Self::find) of the identifier under `context`
+    /// returns it from then on. A layer read from no asset is found under every
+    /// context already. A composition read of the store does not stop it;
+    /// fails with [`LayerError::Busy`] inside an edit of the store.
+    pub(crate) fn bind(&self, handle: &LayerHandle, context: &ar::ResolverContext) -> Result<(), LayerError> {
+        let slots = self.slots.try_borrow().map_err(|_| LayerError::Busy)?;
+        let index = handle.token.key.index;
+        if slots.unread.get(handle.identifier()) != Some(&index) {
+            self.bind_slot(handle.identifier(), context.clone(), index);
+        }
+        Ok(())
     }
 
     /// Hold `layer`, committing any edit it has staged without notifying its
-    /// sinks, and return a handle to it. Fails, handing the layer back, with
-    /// [`LayerError::Busy`] while the store is borrowed and with
-    /// [`LayerError::Duplicate`] when a live layer already carries its
-    /// identifier or, for a layer read from an asset, its real path.
+    /// sinks, and return a handle to it. A layer read from an asset is bound
+    /// under its identifier to the context it was read under
+    /// ([`bind`](Self::bind)), and one read from no asset is found by its
+    /// identifier under every context.
+    ///
+    /// Fails, handing the layer back, with [`LayerError::Busy`] while the
+    /// store is borrowed, and with [`LayerError::Duplicate`] when a live layer
+    /// was read from its real path, or is found by its identifier under the
+    /// context it was read under. A layer read from no asset is refused when
+    /// any live layer carries its identifier.
     ///
     /// `packages` names each package the layer lies in, with its files where
     /// they were listed. The store holds each package while a live layer lies
@@ -929,8 +1135,21 @@ impl LayerStore {
             });
         };
         let real_path = (!layer.is_anonymous()).then(|| layer.real_path().to_owned());
-        let taken = |index: Option<&u32>| index.is_some_and(|&index| self.live(&slots, index).is_some());
-        if taken(slots.by_identifier.get(layer.identifier()))
+        let context = layer.context().cloned();
+        let taken = |index: Option<&u32>| index.is_some_and(|&index| slots.is_live(index));
+        // A layer read under a context takes its identifier under that
+        // context, and one read from no asset takes it under every context.
+        let named = self
+            .bound
+            .borrow()
+            .0
+            .get(layer.identifier())
+            .into_iter()
+            .flatten()
+            .filter(|(bound, _)| context.as_ref().is_none_or(|context| bound == context))
+            .any(|(_, index)| slots.is_live(*index));
+        if named
+            || taken(slots.unread.get(layer.identifier()))
             || real_path
                 .as_ref()
                 .is_some_and(|path| taken(slots.by_real_path.get(path)))
@@ -944,6 +1163,7 @@ impl LayerStore {
         layer.discard_changes();
         let index = slots.free.pop().unwrap_or_else(|| {
             slots.slots.push(Slot::default());
+            slots.contents.0.push(None);
             u32::try_from(slots.slots.len() - 1).expect("fewer than u32::MAX layers")
         });
         let slot = &mut slots.slots[index as usize];
@@ -962,13 +1182,19 @@ impl LayerStore {
             slots.hold_package(package.clone(), files, index, false);
             held.push(package);
         }
+        slots.contents.0[index as usize] = Some(layer.shared_content());
         slots.slots[index as usize].entry = Some(Entry {
             layer: Rc::new(layer),
             subscribers: sink::Set::default(),
             token: Rc::downgrade(&token),
             packages: held,
         });
-        slots.by_identifier.insert(token.identifier.clone(), index);
+        match context {
+            Some(context) => self.bind_slot(&token.identifier, context, index),
+            None => {
+                slots.unread.insert(token.identifier.clone(), index);
+            }
+        }
         if let Some(real_path) = real_path {
             slots.by_real_path.insert(real_path, index);
         }
@@ -976,6 +1202,15 @@ impl LayerStore {
             token,
             store: Rc::clone(self),
         })
+    }
+
+    /// Binds `identifier` to the slot at `index` under `context`, in place of
+    /// any slot it was bound to under that context. The contexts are compared
+    /// under a shared borrow of the bindings, so a comparison that reads the
+    /// store finds them free.
+    fn bind_slot(&self, identifier: &str, context: ar::ResolverContext, index: u32) {
+        let at = self.bound.borrow().position(identifier, &context);
+        self.bound.borrow_mut().set(identifier, at, context, index);
     }
 
     /// Fails with [`LayerError::Busy`] while a composition read or an edit
@@ -1049,9 +1284,15 @@ impl LayerStore {
             return;
         };
         let dead = mem::take(&mut *self.dead.borrow_mut());
-        // The freed layers drop once the borrow is released, so nothing their
-        // drop reaches finds the store borrowed.
-        let freed: Vec<Entry> = dead.into_iter().filter_map(|key| slots.free_slot(key)).collect();
+        let mut bound = self.bound.borrow_mut();
+        // The freed layers and the contexts that bound them drop once the
+        // borrows are released, so nothing their drop reaches finds the store
+        // borrowed, and a drop that panics leaves the store consistent.
+        let freed: Vec<(Entry, Vec<Binding>)> = dead
+            .into_iter()
+            .filter_map(|key| slots.free_slot(key, &mut bound))
+            .collect();
+        drop(bound);
         drop(slots);
         drop(freed);
     }
@@ -1130,19 +1371,20 @@ impl LayerStore {
             }
         }
         let result = 'edit: {
-            let Ok(mut slots) = self.slots_mut() else {
+            let Ok(slots) = self.slots_mut() else {
                 break 'edit Err(LayerError::Busy.into());
             };
+            let keys: Vec<SlotKey> = handles.iter().map(|handle| handle.token.key).collect();
+            let mut edited = Edited::new(slots, &keys);
             // A single layer, the common edit, takes its slot directly, without
             // the scan that pairs several keys with their slots.
-            if let [handle] = handles {
-                match slots.target(handle.token.key) {
+            if let [key] = keys[..] {
+                match edited.slots.target(key) {
                     Some(target) => f(&mut [target]),
                     None => Err(LayerError::Busy.into()),
                 }
             } else {
-                let keys: Vec<SlotKey> = handles.iter().map(|handle| handle.token.key).collect();
-                match slots.targets(&keys) {
+                match edited.slots.targets(&keys) {
                     Some(mut targets) => f(&mut targets),
                     None => Err(LayerError::Busy.into()),
                 }
@@ -1193,7 +1435,7 @@ impl Slots {
     /// holds the package, whose listing may predate a change. A live
     /// package keeps its listing otherwise: the root chains its layers hold
     /// were read from it.
-    fn hold_package(&mut self, package: String, files: Option<Rc<PackageFiles>>, index: u32, fresh: bool) {
+    fn hold_package(&mut self, package: String, files: Option<Arc<ar::PackageFiles>>, index: u32, fresh: bool) {
         let replace = fresh || self.package(&package).is_none();
         let held = self.packages.entry(package).or_insert(HeldPackage {
             files: None,
@@ -1239,15 +1481,36 @@ impl Slots {
         }
     }
 
-    /// The slot of the live layer whose identifier is `identifier`, or, with
-    /// `real_path`, of the one read from that location.
-    fn find(&self, identifier: &str, real_path: Option<&str>) -> Option<u32> {
-        let live = |index: Option<&u32>| {
-            let &index = index?;
-            let entry = self.slots[index as usize].entry.as_ref()?;
-            (entry.token.strong_count() > 0).then_some(index)
-        };
-        live(self.by_identifier.get(identifier)).or_else(|| live(self.by_real_path.get(real_path?)))
+    /// The slot of the live layer `identifier` names under `context`, or,
+    /// with `real_path`, of the one read from that location
+    /// ([`LayerStore::find`]).
+    fn find(
+        &self,
+        bound: &Bindings,
+        identifier: &str,
+        context: &ar::ResolverContext,
+        real_path: Option<&str>,
+    ) -> Option<u32> {
+        let live = |index: Option<u32>| index.filter(|&index| self.is_live(index));
+        live(self.unread.get(identifier).copied())
+            .or_else(|| live(bound.find(identifier, context)))
+            .or_else(|| self.read_from(real_path?))
+    }
+
+    /// The slot of the live layer read from `real_path`.
+    fn read_from(&self, real_path: &str) -> Option<u32> {
+        self.by_real_path
+            .get(real_path)
+            .copied()
+            .filter(|&index| self.is_live(index))
+    }
+
+    /// Whether the slot at `index` holds a layer some handle holds.
+    fn is_live(&self, index: u32) -> bool {
+        self.slots[index as usize]
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.token.strong_count() > 0)
     }
 
     /// The entry in the slot `key` names, while it holds the filling `key`
@@ -1258,6 +1521,20 @@ impl Slots {
             .get(key.index as usize)
             .filter(|slot| slot.epoch == key.epoch)?;
         slot.entry.as_ref()
+    }
+
+    /// Stops lending the content of the layer in the slot `key` names, which
+    /// an edit is about to take. [`lend`](Self::lend) ends it.
+    fn withhold(&mut self, key: SlotKey) {
+        self.contents.0[key.index as usize] = None;
+    }
+
+    /// Lends the content of the layer in the slot `key` names to the reads
+    /// that follow.
+    fn lend(&mut self, key: SlotKey) {
+        if let Some(content) = self.entry(key).map(|entry| entry.layer.shared_content()) {
+            self.contents.0[key.index as usize] = Some(content);
+        }
     }
 
     /// [`entry`](Self::entry), mutably.
@@ -1297,9 +1574,10 @@ impl Slots {
         found.into_iter().map(|(_, entry)| entry.target()).collect()
     }
 
-    /// Free the slot `key` names when no handle holds it, returning its entry
+    /// Free the slot `key` names when no handle holds it, and drop the
+    /// bindings to it from `bound`, returning its entry and those bindings
     /// for the caller to drop.
-    fn free_slot(&mut self, key: SlotKey) -> Option<Entry> {
+    fn free_slot(&mut self, key: SlotKey, bound: &mut Bindings) -> Option<(Entry, Vec<Binding>)> {
         let slot = self
             .slots
             .get_mut(key.index as usize)
@@ -1311,25 +1589,71 @@ impl Slots {
         // Every guard holds a handle: a slot no handle holds has no guard.
         debug_assert_eq!(Rc::strong_count(&entry.layer), 1, "no guard outlives the handles");
         slot.epoch = slot.epoch.wrapping_add(1);
+        self.withhold(key);
         self.free.push(key.index);
         let unindex = |map: &mut HashMap<String, u32>, name: &str| {
             if map.get(name) == Some(&key.index) {
                 map.remove(name);
             }
         };
-        unindex(&mut self.by_identifier, entry.layer.identifier());
+        unindex(&mut self.unread, entry.layer.identifier());
         unindex(&mut self.by_real_path, entry.layer.real_path());
+        let unbound = bound.unbind(entry.layer.identifier(), key.index);
         for package in &entry.packages {
             self.release_package(package, key.index);
         }
-        Some(entry)
+        Some((entry, unbound))
+    }
+}
+
+impl Bindings {
+    /// The slot `context` binds `identifier` to, live or not.
+    fn find(&self, identifier: &str, context: &ar::ResolverContext) -> Option<u32> {
+        let bindings = self.0.get(identifier)?;
+        bindings
+            .iter()
+            .find(|(bound, _)| bound == context)
+            .map(|&(_, index)| index)
+    }
+
+    /// Where among the bindings of `identifier` the one under `context` is.
+    fn position(&self, identifier: &str, context: &ar::ResolverContext) -> Option<usize> {
+        self.0.get(identifier)?.iter().position(|(bound, _)| bound == context)
+    }
+
+    /// Binds `identifier` to the slot at `index` under `context`: in place of
+    /// the binding at `at`, the [`position`](Self::position) of the one under
+    /// `context`, or else beside the others.
+    fn set(&mut self, identifier: &str, at: Option<usize>, context: ar::ResolverContext, index: u32) {
+        let Some(bindings) = self.0.get_mut(identifier) else {
+            self.0.insert(identifier.to_owned(), vec![(context, index)]);
+            return;
+        };
+        match at {
+            Some(at) => bindings[at].1 = index,
+            None => bindings.push((context, index)),
+        }
+    }
+
+    /// Takes every binding of `identifier` to the slot at `index`, which is
+    /// freed: each binding to a slot is of its layer's own identifier.
+    fn unbind(&mut self, identifier: &str, index: u32) -> Vec<Binding> {
+        let Some(bindings) = self.0.get_mut(identifier) else {
+            return Vec::new();
+        };
+        let (unbound, kept) = mem::take(bindings).into_iter().partition(|&(_, bound)| bound == index);
+        *bindings = kept;
+        if bindings.is_empty() {
+            self.0.remove(identifier);
+        }
+        unbound
     }
 }
 
 impl HeldPackage {
     /// What the package holds, or `None` where no listing of it succeeded:
     /// a package that cannot be opened.
-    pub(crate) fn files(&self) -> Option<&Rc<PackageFiles>> {
+    pub(crate) fn files(&self) -> Option<&Arc<ar::PackageFiles>> {
         self.files.as_ref()
     }
 }
@@ -1578,6 +1902,7 @@ pub(crate) mod tests {
     use std::fs;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::Path as FsPath;
+    use std::sync::atomic::Ordering;
 
     /// The footprint and origin of each commit a [`Footprints`] subscriber saw.
     type Seen = Rc<RefCell<Vec<(Footprint, Option<EditorId>)>>>;
@@ -1696,7 +2021,7 @@ pub(crate) mod tests {
     }
 
     /// Set `/P`'s `documentation` to `text` through `handle`.
-    fn document(handle: &LayerHandle, text: &str) -> Result<bool, LayerError> {
+    pub(crate) fn document(handle: &LayerHandle, text: &str) -> Result<bool, LayerError> {
         handle.edit(|edit| {
             let path = sdf::path("/P")?;
             edit.data_mut()
@@ -1706,7 +2031,7 @@ pub(crate) mod tests {
     }
 
     /// `/P`'s `documentation` as `handle` reads it.
-    fn documentation(handle: &LayerHandle) -> Option<String> {
+    pub(crate) fn documentation(handle: &LayerHandle) -> Option<String> {
         let layer = handle.borrow();
         let value = layer
             .data()
@@ -1724,11 +2049,11 @@ pub(crate) mod tests {
         fs::write(&path, "#usda 1.0\n\ndef Xform \"P\"\n{\n}\n")?;
         let (registry, opens) = counting_registry();
 
-        let first = registry.find_or_open(&path.to_string_lossy())?.expect("resolves");
-        let second = registry.find_or_open(&path.to_string_lossy())?.expect("resolves");
-        assert_eq!(opens.get(), 1, "the second open finds the first");
+        let first = registry.find_or_open(path.to_string_lossy(), None)?.expect("resolves");
+        let second = registry.find_or_open(path.to_string_lossy(), None)?.expect("resolves");
+        assert_eq!(opens.load(Ordering::Relaxed), 1, "the second open finds the first");
         assert_eq!(first, second);
-        assert_eq!(registry.find(&path.to_string_lossy())?, Some(first.clone()));
+        assert_eq!(registry.find(path.to_string_lossy(), None)?, Some(first.clone()));
 
         document(&first, "shared")?;
         assert_eq!(documentation(&second).as_deref(), Some("shared"));
@@ -1742,10 +2067,10 @@ pub(crate) mod tests {
         let path = dir.path().join("shared.usda");
         fs::write(&path, "#usda 1.0\n")?;
         let (registry, opens) = counting_registry();
-        let handle = registry.find_or_open(&path.to_string_lossy())?.expect("resolves");
+        let handle = registry.find_or_open(path.to_string_lossy(), None)?.expect("resolves");
         sdf::layer::tests::append(&path, "def \"P\" {}\n")?;
         assert!(LayerHandle::reload_all(&[handle.clone(), handle.clone()], false)?);
-        assert_eq!(opens.get(), 2, "one open, one reload");
+        assert_eq!(opens.load(Ordering::Relaxed), 2, "one open, one reload");
         assert!(handle.prim("/P")?.is_some());
         Ok(())
     }
@@ -1758,7 +2083,7 @@ pub(crate) mod tests {
         let path = dir.path().join("changed.usda");
         fs::write(&path, "#usda 1.0\n")?;
         let registry = sdf::LayerRegistry::default();
-        let changed = registry.find_or_open(&path.to_string_lossy())?.expect("resolves");
+        let changed = registry.find_or_open(path.to_string_lossy(), None)?.expect("resolves");
         let elsewhere = sdf::LayerRegistry::default()
             .adopt(layer_with_prim("b.usda"))
             .expect("adopts");
@@ -1782,32 +2107,9 @@ pub(crate) mod tests {
         let (registry, opens) = counting_registry();
         let held = registry.adopt(layer_with_prim("held.usda")).unwrap();
 
-        let inner = inside_edit(&held, || registry.find_or_open(&path.to_string_lossy()));
+        let inner = inside_edit(&held, || registry.find_or_open(path.to_string_lossy(), None));
         assert!(matches!(inner, Err(crate::Error::Layer(LayerError::Busy))));
-        assert_eq!(opens.get(), 0, "nothing was read");
-        Ok(())
-    }
-
-    /// A layer whose resolver is a clone of the registry that holds it is
-    /// freed once its handles and the registry drop: the registry refers to its
-    /// layers weakly, so the layer keeping the registry does not keep itself.
-    #[test]
-    fn registry_resolver_no_cycle() -> crate::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("own.usda");
-        fs::write(&path, "#usda 1.0\n")?;
-        let registry = sdf::LayerRegistry::default();
-        let mut layer = Layer::open_with(registry.clone(), path.to_string_lossy())?;
-        let marker = Rc::new(());
-        let held = Rc::clone(&marker);
-        layer.add_sink(move |_: &str, _: &sdf::ChangeList| {
-            let _ = &held;
-        });
-        let handle = registry.adopt(layer).unwrap();
-
-        drop(handle);
-        drop(registry);
-        assert_eq!(Rc::strong_count(&marker), 1, "the layer was freed with its store");
+        assert_eq!(opens.load(Ordering::Relaxed), 0, "nothing was read");
         Ok(())
     }
 
@@ -1819,9 +2121,9 @@ pub(crate) mod tests {
         let layer = layer_with_prim("first.usda");
         let identifier = layer.identifier().to_owned();
         drop(registry.adopt(layer).unwrap());
-        assert_eq!(registry.find(&identifier).unwrap(), None);
+        assert_eq!(registry.find(&identifier, None).unwrap(), None);
         let again = registry.adopt(Layer::new_in_memory(identifier.clone())).unwrap();
-        assert_eq!(registry.find(&identifier).unwrap(), Some(again));
+        assert_eq!(registry.find(&identifier, None).unwrap(), Some(again));
     }
 
     /// A layer found through a search path keeps the bare path as its
@@ -1834,10 +2136,12 @@ pub(crate) mod tests {
         fs::write(lib.join("lib.usda"), "#usda 1.0\n")?;
         let registry = sdf::LayerRegistry::new(Box::new(ar::DefaultResolver::with_search_paths([&lib])));
 
-        let searched = registry.find_or_open("lib.usda")?.expect("found on the search path");
+        let searched = registry
+            .find_or_open("lib.usda", None)?
+            .expect("found on the search path");
         assert_eq!(searched.identifier(), "lib.usda");
         let direct = registry
-            .find_or_open(&lib.join("lib.usda").to_string_lossy())?
+            .find_or_open(lib.join("lib.usda").to_string_lossy(), None)?
             .expect("resolves");
         assert_eq!(direct, searched, "one layer, found by the file it was read from");
         Ok(())
@@ -1886,7 +2190,7 @@ pub(crate) mod tests {
         assert_eq!(Rc::strong_count(&marker), 2, "held until a sweep");
         registry.sweep();
         assert_eq!(Rc::strong_count(&marker), 1, "the sweep freed the layer");
-        assert_eq!(registry.find(&identifier).unwrap(), None);
+        assert_eq!(registry.find(&identifier, None).unwrap(), None);
     }
 
     /// A hold keeps every sweep from freeing a layer, and releasing the last
@@ -1978,7 +2282,7 @@ pub(crate) mod tests {
         let layer = layer_with_prim("adopted.usda");
         let identifier = layer.identifier().to_owned();
         let handle = registry.adopt(layer).unwrap();
-        assert_eq!(registry.find(&identifier).unwrap().as_ref(), Some(&handle));
+        assert_eq!(registry.find(&identifier, None).unwrap().as_ref(), Some(&handle));
 
         let refused = registry
             .adopt(Layer::new_in_memory(identifier.clone()))
@@ -2016,8 +2320,9 @@ pub(crate) mod tests {
         assert_eq!(documentation(&a).as_deref(), Some("outer"), "the outer edit committed");
     }
 
-    /// A footprint names each field set or erased on a spec that existed, and
-    /// each spec created or erased. A record carries its transaction's origin.
+    /// A footprint names each field set to another value or erased on a spec
+    /// that existed, and each spec created or erased; a field the edit puts
+    /// back is left out. A record carries its transaction's origin.
     #[test]
     fn footprint_fields_specs() {
         let registry = sdf::LayerRegistry::default();
@@ -2027,6 +2332,8 @@ pub(crate) mod tests {
                 let path = sdf::path("/P")?;
                 edit.data_mut()
                     .set_field(&path, "documentation", vt::Value::String("old".into()));
+                edit.data_mut()
+                    .set_field(&path, "kind", vt::Value::Token("group".into()));
                 sdf::PrimSpec::new(edit.data_mut(), "/Q", sdf::Specifier::Def, "Xform")?;
                 Ok(())
             })
@@ -2041,6 +2348,10 @@ pub(crate) mod tests {
                 edit.data_mut()
                     .set_field(&path, "comment", vt::Value::String("new".into()));
                 edit.data_mut().erase_field(&path, "documentation");
+                edit.data_mut()
+                    .set_field(&path, "kind", vt::Value::Token("component".into()));
+                edit.data_mut()
+                    .set_field(&path, "kind", vt::Value::Token("group".into()));
                 Ok(())
             })
             .unwrap();
@@ -2241,7 +2552,7 @@ pub(crate) mod tests {
         for name in ["a.usda", "b.usda"] {
             let path = dir.join(name);
             fs::write(&path, initial)?;
-            handles.push(registry.find_or_open(&path.to_string_lossy())?.expect("resolves"));
+            handles.push(registry.find_or_open(path.to_string_lossy(), None)?.expect("resolves"));
             sdf::layer::tests::append(&path, appended)?;
         }
         Ok(handles)
@@ -2321,7 +2632,7 @@ pub(crate) mod tests {
         drop(handle);
         registry.sweep();
         assert_eq!(Rc::strong_count(&marker), 2, "the guard keeps the layer");
-        assert!(registry.find(&identifier).unwrap().is_some(), "and its slot");
+        assert!(registry.find(&identifier, None).unwrap().is_some(), "and its slot");
 
         let store = registry.store();
         let hold = store.hold();
@@ -2330,7 +2641,7 @@ pub(crate) mod tests {
         assert_eq!(Rc::strong_count(&marker), 2, "the hold defers the free");
         drop(hold);
         assert_eq!(Rc::strong_count(&marker), 1, "the hold's release frees the layer");
-        assert_eq!(registry.find(&identifier).unwrap(), None);
+        assert_eq!(registry.find(&identifier, None).unwrap(), None);
     }
 
     /// Inside an edit, borrowing any layer of the registry is `Busy`: the
@@ -2360,7 +2671,7 @@ pub(crate) mod tests {
         let path = dir.path().join("saved.usda");
         fs::write(&path, "#usda 1.0\n\ndef \"P\"\n{\n}\n")?;
         let registry = sdf::LayerRegistry::default();
-        let handle = registry.find_or_open(&path.to_string_lossy())?.expect("resolves");
+        let handle = registry.find_or_open(path.to_string_lossy(), None)?.expect("resolves");
         document(&handle, "unsaved")?;
 
         let guard = handle.borrow();
@@ -2400,7 +2711,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir()?;
         let (registry, opens) = counting_registry();
         let handles = stale_pair(&registry, dir.path(), "#usda 1.0\n", "def \"P\" {}\n")?;
-        let opened = opens.get();
+        let opened = opens.load(Ordering::Relaxed);
 
         let guard = handles[1].borrow();
         let reloaded = LayerHandle::reload_all(&handles, false);
@@ -2408,7 +2719,7 @@ pub(crate) mod tests {
             matches!(reloaded, Err(crate::Error::Layer(LayerError::Busy))),
             "{reloaded:?}"
         );
-        assert_eq!(opens.get(), opened, "no file was read");
+        assert_eq!(opens.load(Ordering::Relaxed), opened, "no file was read");
         drop(guard);
         assert!(handles[0].borrow().prim("/P")?.is_none(), "nothing was reloaded");
         Ok(())
@@ -2423,7 +2734,9 @@ pub(crate) mod tests {
         let handles = stale_pair(&registry, dir.path(), "#usda 1.0\n", "def \"P\" {}\n")?;
         let unchanged = dir.path().join("c.usda");
         fs::write(&unchanged, "#usda 1.0\n")?;
-        let c = registry.find_or_open(&unchanged.to_string_lossy())?.expect("resolves");
+        let c = registry
+            .find_or_open(unchanged.to_string_lossy(), None)?
+            .expect("resolves");
 
         let guard = c.borrow();
         assert!(LayerHandle::reload_all(
@@ -2478,31 +2791,29 @@ def (
     /// another target reloads to its file as it was computed.
     #[test]
     fn reload_refuses_resolver_edit() -> crate::Result<()> {
+        thread_local! {
+            /// The layer the resolver edits while it reads `b.usda`, once set.
+            static TARGET: RefCell<Option<LayerHandle>> = const { RefCell::new(None) };
+            /// What the resolver's edit returned.
+            static TRIED: RefCell<Option<Result<bool, LayerError>>> = const { RefCell::new(None) };
+        }
         let dir = tempfile::tempdir()?;
-        let target: HandleCell = Rc::default();
-        let armed = Rc::new(Cell::new(false));
-        let tried = Rc::new(RefCell::new(None));
-        let resolver = {
-            let (target, armed, tried) = (Rc::clone(&target), Rc::clone(&armed), Rc::clone(&tried));
-            HookResolver::new(move |resolved| {
-                let reading_b = resolved.to_str().is_some_and(|path| path.ends_with("b.usda"));
-                if armed.get() && reading_b {
-                    let a = target.borrow().clone().expect("the target is set");
-                    tried.replace(Some(document(&a, "from the resolver")));
-                }
-            })
-        };
+        let resolver = HookResolver::new(|resolved| {
+            let reading_b = resolved.as_str().ends_with("b.usda");
+            if reading_b && let Some(a) = TARGET.with_borrow(Clone::clone) {
+                TRIED.set(Some(document(&a, "from the resolver")));
+            }
+        });
         let registry = sdf::LayerRegistry::new(Box::new(resolver));
         let handles = stale_pair(&registry, dir.path(), "#usda 1.0\ndef \"P\" {}\n", "def \"Q\" {}\n")?;
-        target.replace(Some(handles[0].clone()));
+        TARGET.set(Some(handles[0].clone()));
 
-        armed.set(true);
         assert!(LayerHandle::reload_all(&handles, false)?);
-        let tried = tried.take().expect("the resolver ran");
+        let tried = TRIED.take().expect("the resolver ran");
         assert!(matches!(tried, Err(LayerError::Busy)), "{tried:?}");
         assert!(handles[0].borrow().prim("/Q")?.is_some(), "a reloaded");
         assert_eq!(documentation(&handles[0]), None, "a matches its file");
-        target.take();
+        TARGET.take();
         Ok(())
     }
 
@@ -2523,17 +2834,17 @@ def (
     /// edits a target then lands after the reload, as its own transaction.
     #[test]
     fn reload_defers_freeing() -> crate::Result<()> {
+        thread_local! {
+            /// The handle to `c.usda` the resolver drops while it reads
+            /// `b.usda`, once set.
+            static DOOMED: RefCell<Option<LayerHandle>> = const { RefCell::new(None) };
+        }
         let dir = tempfile::tempdir()?;
-        let doomed: HandleCell = Rc::default();
-        let armed = Rc::new(Cell::new(false));
-        let resolver = {
-            let (doomed, armed) = (Rc::clone(&doomed), Rc::clone(&armed));
-            HookResolver::new(move |resolved| {
-                if armed.get() && resolved.to_str().is_some_and(|path| path.ends_with("b.usda")) {
-                    doomed.take();
-                }
-            })
-        };
+        let resolver = HookResolver::new(|resolved| {
+            if resolved.as_str().ends_with("b.usda") {
+                DOOMED.take();
+            }
+        });
         let registry = sdf::LayerRegistry::new(Box::new(resolver));
         let handles = stale_pair(&registry, dir.path(), "#usda 1.0\ndef \"P\" {}\n", "def \"Q\" {}\n")?;
         let log: Log = Rc::default();
@@ -2550,11 +2861,10 @@ def (
         c.add_sink(move |_: &str, _: &sdf::ChangeList| {
             let _ = &on_drop;
         });
-        doomed.replace(Some(registry.adopt(c).unwrap()));
+        DOOMED.set(Some(registry.adopt(c).unwrap()));
 
-        armed.set(true);
         assert!(LayerHandle::reload_all(&handles, false)?);
-        assert!(doomed.borrow().is_none(), "the resolver dropped c's handle");
+        assert!(DOOMED.with_borrow(Option::is_none), "the resolver dropped c's handle");
         assert_eq!(*log.borrow(), ["reload", "edit"], "the drop's edit follows the reload");
         assert!(handles[0].borrow().prim("/Q")?.is_some(), "a reloaded");
         assert_eq!(documentation(&handles[0]).as_deref(), Some("from a drop"));

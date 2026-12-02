@@ -1,6 +1,6 @@
 ---
 name: commit
-description: Stage and commit changes with pre-flight checks, doc updates, and roadmap tracking.
+description: Stage and commit changes with pre-flight checks, doc updates, and compliance tracking.
 argument-hint: "[description]"
 disable-model-invocation: false
 allowed-tools: Bash(cargo *) Bash(git *)
@@ -20,6 +20,7 @@ Follow these steps:
 2. **Verify test coverage** (skip if no code changes):
    - Check if the changes are covered by existing tests.
    - If new functionality was added without tests, add them before proceeding.
+   - If the change touches a hot path, check that its current code was measured as the Performance section of `CLAUDE.md` asks and shows no regression. If not, run the benchmarks before proceeding. The figures go in the commit message.
 
 3. **Analyze changes**:
    - Run `git status` and `git diff` to understand staged and unstaged changes.
@@ -32,10 +33,15 @@ Follow these steps:
    - If the changes affect module structure or public API, update the Architecture section in CLAUDE.md.
    - Stage any doc changes alongside the code changes.
 
-5. **Update roadmap**:
-   - If the changes implement a feature listed in ROADMAP.md, update the Version column to `main`.
-   - Keep the row's Notes cell laconic: it says what is supported and what remains, not every feature handled. The ROADMAP.md Style section in CLAUDE.md has the shape.
-   - Stage ROADMAP.md alongside the other changes.
+5. **Update feature tracking**:
+   - If the changes implement a core specification feature listed in COMPLIANCE.md, update the Version column to `main`.
+   - Everything outside the core specification is tracked in the README of the crate that implements it, not in COMPLIANCE.md, which only links to it. Update that README instead:
+     - `openusd`: a change to a C++ SDK feature the specification does not cover updates its row in the "Beyond the core specification" table of `crates/openusd/README.md`, setting the Version column to `main`.
+     - `openusd-schemas`: a change that adds to a schema family, or closes one of its `Remaining` items, updates the family's row in the Schema families table of `crates/openusd-schemas/README.md`.
+     - `openusd-mtlx`: a change that reads something new, closes a gap or adds a difference from C++ updates the "What it reads", "What it does not read yet" or "Differences from `usdMtlx`" list of `crates/openusd-mtlx/README.md`.
+     - `openusd-imaging`: a change that adds a scene index, data source or schema updates the "What it has" table of `crates/openusd-imaging/README.md`.
+   - Keep each row or list item laconic: it says what is supported and what remains, not every feature handled. The Feature Tracking Style section in CLAUDE.md has the shape.
+   - Stage the edited file alongside the other changes.
 
 6. **Generate commit message**:
    - Draft the message, then revise it with the `writing-review` skill's commit-message rules (`references/commit-messages.md`): an imperative subject of 50 characters or fewer, a body wrapped at 72 only for what the subject and diff cannot say, present tense, no phantom history, and nothing about test status or the review.

@@ -55,7 +55,6 @@ impl ClipsAPI {
     /// prepend/append/delete operators to edit a composed order.
     pub fn set_clip_sets(&self, clip_sets: sdf::StringListOp) -> Result<(), StageAuthoringError> {
         self.prim()
-            .clone()
             .set_metadata(sdf::FieldKey::ClipSets.as_str(), Value::StringListOp(clip_sets))?;
         Ok(())
     }
@@ -75,7 +74,6 @@ impl ClipsAPI {
     /// read-modify-write the dictionary.
     pub fn set_clips(&self, clips: vt::Dictionary) -> Result<(), StageAuthoringError> {
         self.prim()
-            .clone()
             .set_metadata(sdf::FieldKey::Clips.as_str(), Value::Dictionary(clips))?;
         Ok(())
     }
@@ -319,7 +317,6 @@ impl ClipsAPI {
     /// authored there (C++ `SetMetadataByDictKey` with `clipSet:key`).
     fn set_field(&self, clip_set: &str, key: &str, value: Value) -> Result<(), StageAuthoringError> {
         self.prim()
-            .clone()
             .set_metadata_by_key(sdf::FieldKey::Clips.as_str(), &format!("{clip_set}:{key}"), value)?;
         Ok(())
     }
@@ -345,7 +342,7 @@ mod tests {
     /// `asset[] assetPaths`, `double2[] active`, `string primPath`.
     #[test]
     fn reads_explicit_clip_set_from_fixture() -> Result<()> {
-        let stage = Stage::open(&fixture("clip_asset_anchor"))?;
+        let stage = Stage::open(fixture("clip_asset_anchor"))?;
         let clips = ClipsAPI::from_prim_unchecked(stage.prim("/Model")?);
 
         assert_eq!(clips.clip_set_names()?, vec!["default".to_string()]);
@@ -361,7 +358,7 @@ mod tests {
     /// would silently miss.
     #[test]
     fn reads_template_clip_set_from_fixture() -> Result<()> {
-        let stage = Stage::open(&fixture("clip_template"))?;
+        let stage = Stage::open(fixture("clip_template"))?;
         let clips = ClipsAPI::from_prim_unchecked(stage.prim("/Model")?);
 
         assert_eq!(
@@ -538,7 +535,7 @@ mod tests {
     /// assets.
     #[test]
     fn generate_manifest_declares_sampled() -> Result<()> {
-        let stage = Stage::open(&fixture("clip_manifest_gen"))?;
+        let stage = Stage::open(fixture("clip_manifest_gen"))?;
         let clips = ClipsAPI::from_prim_unchecked(stage.prim("/Model")?);
 
         let manifest = clips.generate_clip_manifest("default", false)?.expect("set resolves");
@@ -559,7 +556,7 @@ mod tests {
     /// and again at 8, so `z` — which only `clip_2` carries — is blocked twice.
     #[test]
     fn generate_manifest_blocks_missing() -> Result<()> {
-        let stage = Stage::open(&fixture("clip_manifest_gen"))?;
+        let stage = Stage::open(fixture("clip_manifest_gen"))?;
         let clips = ClipsAPI::from_prim_unchecked(stage.prim("/Model")?);
 
         let manifest = clips.generate_clip_manifest("default", true)?.expect("set resolves");
@@ -588,7 +585,7 @@ mod tests {
     #[test]
     fn generate_manifest_round_trip() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let stage = Stage::open(&fixture("clip_manifest_gen"))?;
+        let stage = Stage::open(fixture("clip_manifest_gen"))?;
         let clips = ClipsAPI::from_prim_unchecked(stage.prim("/Model")?);
         assert!(clips.generate_clip_manifest("nope", false)?.is_none());
 
@@ -641,7 +638,7 @@ def "Model" (
 "#,
         )?;
 
-        let stage = Stage::open(&dir.path().join("root.usda").to_string_lossy())?;
+        let stage = Stage::open(dir.path().join("root.usda").to_string_lossy())?;
         let clips = ClipsAPI::from_prim_unchecked(stage.prim("/Model")?);
         let error = clips
             .generate_clip_manifest("default", false)

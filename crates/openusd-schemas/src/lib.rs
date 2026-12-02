@@ -9,7 +9,7 @@
 //! Every view is generated at build time by
 //! [`openusd-build`](https://docs.rs/openusd-build) from the definitions this
 //! crate vendors under `schemas/<library>/schema.usda`, copied from OpenUSD
-//! v26.05: a family's views, the tokens it names things by, and the schema
+//! v26.08: a family's views, the tokens it names things by, and the schema
 //! data a registry reads its fallbacks and inheritance from. What is
 //! hand-written beside them is what a property cannot say — a transform
 //! stack, a skinning topology, a render spec.
@@ -839,18 +839,19 @@ pub(crate) mod tests {
         Stage::builder().schema_registry(schema_registry()).in_memory(name)
     }
 
-    /// How many edits `stage` commits from here on.
+    /// How many edits `stage` commits from here on, counted while the
+    /// returned subscription lives.
     #[allow(
         dead_code,
         reason = "which families' tests reach for it depends on the features enabled"
     )]
-    pub(crate) fn commits(stage: &Stage) -> Rc<Cell<usize>> {
+    pub(crate) fn commits(stage: &Stage) -> (Rc<Cell<usize>>, usd::Subscription) {
         let commits = Rc::new(Cell::new(0));
         let counted = commits.clone();
-        stage
+        let sink = stage
             .add_sink(move |_stage: &Stage, _change: &usd::CommittedChange<'_>| counted.set(counted.get() + 1))
             .unwrap();
-        commits
+        (commits, sink)
     }
 
     /// A stage opened from `usda` text written to a fresh directory, carrying

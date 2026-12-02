@@ -1,7 +1,7 @@
 use strum::VariantArray;
 
-use super::ValueTypeName;
-use crate::vt::ValueKind;
+use super::{ValueTypeName, Variability};
+use crate::vt::{self, ValueKind};
 
 /// The following fields are pre-registered by Sdf.
 ///
@@ -443,6 +443,24 @@ pub fn is_vector_field(field: &str) -> bool {
     VECTORS.contains(&field)
 }
 
+/// The fallback of `field` where it is one every property spec requires but
+/// may leave unstored, or `None` for any other field (C++ `SdfSchema`'s
+/// required property fields, which `SdfLayer::HasField` answers with their
+/// fallback on a spec that stores none).
+///
+/// A property spec states `variability` and `custom` whether or not it
+/// stores them; the text format stores neither at its fallback, `varying`
+/// and `false`.
+pub fn property_fallback(field: &str) -> Option<vt::Value> {
+    if field == FieldKey::Variability.as_str() {
+        Some(vt::Value::Variability(Variability::Varying))
+    } else if field == FieldKey::Custom.as_str() {
+        Some(vt::Value::Bool(false))
+    } else {
+        None
+    }
+}
+
 /// Whether generic field resolution folds list-op opinions authored for
 /// `field` (spec 12.2.6).
 ///
@@ -454,7 +472,7 @@ pub fn is_vector_field(field: &str) -> bool {
 /// untouched (C++ `UsdStage::_IsPrivateFieldKey` shields the same fields from
 /// its generic metadata path).
 pub fn folds_list_ops(field: &str) -> bool {
-    const DEDICATED: [FieldKey; 10] = [
+    const DEDICATED: [FieldKey; 11] = [
         FieldKey::References,
         FieldKey::Payload,
         FieldKey::InheritPaths,
@@ -465,6 +483,7 @@ pub fn folds_list_ops(field: &str) -> bool {
         FieldKey::ClipSets,
         FieldKey::Default,
         FieldKey::TimeSamples,
+        FieldKey::Spline,
     ];
     !DEDICATED.iter().any(|key| key.as_str() == field)
 }

@@ -36,13 +36,14 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
+use std::iter;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 
 use strum::{Display, EnumCount, FromRepr};
 
 use crate::tf;
-use crate::{sdf, vt};
+use crate::{sdf, ts, vt};
 
 /// An enum that specifies the type of an object.
 /// Objects are entities that have fields and are addressable by path.
@@ -88,7 +89,7 @@ macro_rules! impl_spec_debug {
 }
 
 /// Per-path storage record kept by the in-memory [`Data`](crate::sdf::Data)
-/// backend: a [`SpecType`](sdf::SpecType) plus the spec's fields in authored
+/// backend: a [`SpecType`] plus the spec's fields in authored
 /// order. The analogue of C++ `SdfData`'s private `_SpecData`.
 ///
 /// This is backend storage, distinct from the [`Spec`] handle that reads and
@@ -406,14 +407,7 @@ impl<'a> PrimSpecMut<'a> {
         let type_name: String = type_name.into();
         require_prim_leaf(&path)?;
         ensure_prim_chain(data, &path)?;
-        data.set_field(
-            &path,
-            sdf::FieldKey::Specifier.as_str(),
-            vt::Value::Specifier(specifier),
-        );
-        if !type_name.is_empty() {
-            data.set_field(&path, sdf::FieldKey::TypeName.as_str(), vt::Value::token(type_name));
-        }
+        declare_prim(data, &path, specifier, &type_name);
         Ok(Self::get(data, path).expect("ensure_prim_chain created a prim spec"))
     }
 
@@ -851,7 +845,9 @@ where
     }
 
     /// Remove the first `subLayers` entry matching `path` and its aligned
-    /// `subLayerOffsets` entry, returning whether anything was removed.
+    /// `subLayerOffsets` entry, returning whether anything was removed. The
+    /// last sublayer removed leaves `subLayers` unauthored and
+    /// `subLayerOffsets` an empty list, as C++ leaves them.
     pub fn remove_sublayer(&mut self, path: &str) -> bool {
         let Some(mut paths) = self.sublayer_paths() else {
             return false;
@@ -862,7 +858,10 @@ where
         let mut offsets = self.sublayer_offsets(paths.len());
         paths.remove(idx);
         offsets.remove(idx);
-        self.set(sdf::FieldKey::SubLayers.as_str(), vt::Value::StringVec(paths));
+        match paths.is_empty() {
+            true => self.erase(sdf::FieldKey::SubLayers.as_str()),
+            false => self.set(sdf::FieldKey::SubLayers.as_str(), vt::Value::StringVec(paths)),
+        }
         self.set(
             sdf::FieldKey::SubLayerOffsets.as_str(),
             vt::Value::LayerOffsetVec(offsets),
@@ -1109,6 +1108,17 @@ where
         self.get(sdf::FieldKey::TimeSamples)
     }
 
+    /// The spline, if authored (C++ `SdfAttributeSpec::GetSpline`), in the
+    /// layer's own time.
+    pub fn spline(&self) -> Option<ts::Spline> {
+        self.get(sdf::FieldKey::Spline)
+    }
+
+    /// Whether a spline is authored (C++ `SdfAttributeSpec::HasSpline`).
+    pub fn has_spline(&self) -> bool {
+        self.has_field(sdf::FieldKey::Spline.as_str())
+    }
+
     /// The unit this attribute's values are expressed in (C++
     /// `SdfAttributeSpec::GetDisplayUnit`): the authored `displayUnit`, and
     /// otherwise the unit its declared type measures in.
@@ -1200,9 +1210,26 @@ where
         Ok(())
     }
 
+    /// Set the spline (C++ `SdfAttributeSpec::SetSpline`), which must be one
+    /// the declared type takes
+    /// ([`ValueTypeName::validate_spline`](sdf::ValueTypeName::validate_spline)).
+    /// A spec's time samples answer before its spline does.
+    pub fn set_spline(&mut self, spline: ts::Spline) -> Result<(), sdf::AuthoringError> {
+        self.declared_type()?
+            .ok_or(sdf::ValueTypeError::Empty)?
+            .validate_spline(&spline)?;
+        self.set(sdf::FieldKey::Spline.as_str(), vt::Value::Spline(spline));
+        Ok(())
+    }
+
+    /// Clear any authored spline (C++ `SdfAttributeSpec::ClearSpline`).
+    pub fn clear_spline(&mut self) {
+        self.erase(sdf::FieldKey::Spline.as_str());
+    }
+
     /// Redeclare the value type (C++ `SdfAttributeSpec::SetTypeName`). An
-    /// empty spelling is rejected, and the spec's `default` and every time
-    /// sample must pass the new type's
+    /// empty spelling is rejected, the spec's spline must be one the new type
+    /// takes, and its `default` and every time sample must pass the new type's
     /// [`validate`](sdf::ValueTypeName::validate) — a block passes, an opaque
     /// value never does — so the spec stays self-consistent with the values it
     /// holds. C++ writes the token as plain metadata; the validation is this
@@ -1221,6 +1248,17 @@ where
         if let TimeSamplesField::Samples(samples) = self.time_samples_field()? {
             for (_, sample) in &samples {
                 type_name.validate(sample)?;
+            }
+        }
+        match self.field(sdf::FieldKey::Spline.as_str())? {
+            None => {}
+            Some(vt::Value::Spline(spline)) => type_name.validate_spline(&spline)?,
+            Some(_) => {
+                return Err(SpecError::FieldType {
+                    field: sdf::FieldKey::Spline.as_str(),
+                    expected: "Spline",
+                }
+                .into());
             }
         }
         self.set(sdf::FieldKey::TypeName.as_str(), vt::Value::Token(type_name.as_token()));
@@ -1439,7 +1477,41 @@ pub(crate) fn create_property_spec(
     validate_token_vec(data, &prim_path, sdf::ChildrenKey::PropertyChildren)?;
     ensure_prim_chain(data, &prim_path)?;
     add_to_token_vec(data, &prim_path, sdf::ChildrenKey::PropertyChildren, &property_name)?;
+    declare_property(data, path, spec_type, type_name, variability, custom);
+    Ok(())
+}
 
+/// Creates the prim spec at `path`, or upgrades the one there, with
+/// `specifier` and `type_name`. An empty `type_name` leaves `typeName`
+/// unauthored. The parent's `primChildren` is left to the caller, which
+/// writes each parent's list once when it lays down a whole namespace.
+pub(crate) fn declare_prim(
+    data: &mut dyn sdf::AbstractData,
+    path: &sdf::Path,
+    specifier: sdf::Specifier,
+    type_name: &str,
+) {
+    if !data.has_spec(path) {
+        data.create_spec(path.clone(), sdf::SpecType::Prim);
+    }
+    data.set_field(path, sdf::FieldKey::Specifier.as_str(), vt::Value::Specifier(specifier));
+    if !type_name.is_empty() {
+        data.set_field(path, sdf::FieldKey::TypeName.as_str(), vt::Value::token(type_name));
+    }
+}
+
+/// Creates the property spec at `path`, which holds none, and authors
+/// `typeName` (attributes only), `variability` and `custom`. The prim's
+/// `propertyChildren` is left to the caller, which writes the list once
+/// when it lays down a whole prim.
+pub(crate) fn declare_property(
+    data: &mut dyn sdf::AbstractData,
+    path: &sdf::Path,
+    spec_type: sdf::SpecType,
+    type_name: Option<sdf::ValueTypeName>,
+    variability: sdf::Variability,
+    custom: bool,
+) {
     data.create_spec(path.clone(), spec_type);
     if let Some(type_name) = type_name {
         data.set_field(
@@ -1461,7 +1533,6 @@ pub(crate) fn create_property_spec(
         sdf::FieldKey::Custom.as_str(),
         custom.then_some(vt::Value::Bool(true)),
     );
-    Ok(())
 }
 
 /// Author `value` at `key`, or erase the field when `value` is `None`.
@@ -1472,16 +1543,22 @@ fn set_or_erase(data: &mut dyn sdf::AbstractData, path: &sdf::Path, key: &str, v
     }
 }
 
-/// Ensure prim specs exist for every ancestor of `target` and for `target`
-/// itself, creating missing ones as `over`. Updates each parent's
-/// `primChildren` to include the next name along the chain. Idempotent.
-/// `target` is an absolute, non-root prim path, or one whose leaf is a
-/// variant selection; the pseudo-root, a property path and a bare variant-set
-/// path (`/Prim{set=}`) are [`sdf::AuthoringError::InvalidPath`].
+/// Ensure prim specs exist for `target` and every ancestor, creating missing
+/// ones as `over` (C++ `Sdf_UncheckedCreatePrimInLayer`). The walk goes up
+/// from `target` to the first spec the data holds, then creates each missing
+/// spec root-most first, listing its name in its parent's child list. The
+/// spec the walk stops at and everything above it are left as they are: a
+/// held spec missing from its parent's child list stays missing from it, and
+/// a `target` that is held already writes nothing. Idempotent. `target` is an
+/// absolute, non-root prim path, or one whose leaf is a variant selection;
+/// the pseudo-root, a property path and a bare variant-set path
+/// (`/Prim{set=}`) are [`sdf::AuthoringError::InvalidPath`].
 ///
-/// Errors with [`sdf::AuthoringError::InvalidPath`] if any ancestor or `target`
-/// path already holds a spec of a non-prim type — stamping `primChildren`
-/// onto an Attribute or Relationship spec would corrupt the layer.
+/// Errors with [`sdf::AuthoringError::InvalidPath`], writing nothing, if the
+/// first spec the walk finds is of another type than the path asks for, or
+/// the child list a new name goes into holds something other than a
+/// `TokenVec`: stamping `primChildren` onto an Attribute or Relationship spec
+/// would corrupt the layer.
 ///
 /// Authoring a `target` that carries `{set=sel}` variant selections also
 /// materializes the variant-set / variant scaffolding along the way, which is
@@ -1491,62 +1568,58 @@ pub(crate) fn ensure_prim_chain(
     data: &mut dyn sdf::AbstractData,
     target: &sdf::Path,
 ) -> Result<(), sdf::AuthoringError> {
-    let chain = namespace_chain(target)?;
-    let abs_root = sdf::Path::abs_root();
+    // Leaf first, up to the first spec held; `parent` ends as that spec, or
+    // the pseudo-root when the walk runs past the root prim.
+    let mut missing = Vec::new();
+    let mut parent = sdf::Path::abs_root();
+    for elem in chain_up(target)? {
+        match data.spec_type(&elem.path) {
+            None => missing.push(elem),
+            Some(existing) if existing == elem.spec_type => {
+                parent = elem.path;
+                break;
+            }
+            Some(_) => {
+                return Err(sdf::AuthoringError::InvalidPath {
+                    path: elem.path,
+                    reason: "spec exists with an incompatible SpecType",
+                });
+            }
+        }
+    }
+    let Some(top) = missing.last() else {
+        return Ok(());
+    };
 
-    // The first element's parent is the pseudo-root; if a spec already sits
-    // there it must be a `PseudoRoot`, or `primChildren` would be stamped onto
-    // the wrong spec type below.
-    let root_type = data.spec_type(&abs_root);
-    if matches!(root_type, Some(ty) if ty != sdf::SpecType::PseudoRoot) {
+    // Every check comes before the first write. A spec already at the
+    // pseudo-root must be a `PseudoRoot`, and the one list a new name joins on
+    // a held spec must be a `TokenVec` (or absent); the other lists belong to
+    // specs created below.
+    let root_type = data.spec_type(&parent);
+    if parent.is_abs_root() && matches!(root_type, Some(ty) if ty != sdf::SpecType::PseudoRoot) {
         return Err(sdf::AuthoringError::InvalidPath {
-            path: abs_root,
+            path: parent,
             reason: "root spec exists with a non-PseudoRoot SpecType",
         });
     }
-
-    // The parent of each element is positional: the preceding element, or the
-    // pseudo-root for the first.
-    let parent_of = |i: usize| if i == 0 { &abs_root } else { &chain[i - 1].path };
-
-    // First pass: every existing spec along the chain must already hold the
-    // SpecType the chain expects, and every child-list field must be a
-    // `TokenVec` (or absent). Stamping `primChildren` onto an Attribute, or a
-    // variant set onto a non-prim, would corrupt the layer.
-    for (i, elem) in chain.iter().enumerate() {
-        if let Some(existing) = data.spec_type(&elem.path)
-            && existing != elem.spec_type
-        {
-            return Err(sdf::AuthoringError::InvalidPath {
-                path: elem.path.clone(),
-                reason: "spec exists with an incompatible SpecType",
-            });
-        }
-        validate_token_vec(data, parent_of(i), elem.child_key)?;
-    }
-
-    // Materialize the pseudo-root so the first element's parent is present;
-    // every other element's parent is itself an earlier element in the chain.
+    validate_token_vec(data, &parent, top.child_key)?;
     if root_type.is_none() {
-        data.create_spec(abs_root.clone(), sdf::SpecType::PseudoRoot);
+        data.create_spec(parent.clone(), sdf::SpecType::PseudoRoot);
     }
 
-    // Second pass: register each child name on its parent and create the spec.
-    for (i, elem) in chain.iter().enumerate() {
-        add_to_token_vec(data, parent_of(i), elem.child_key, &elem.child_name)?;
-
-        if data.spec_type(&elem.path).is_none() {
-            data.create_spec(elem.path.clone(), elem.spec_type);
-            // Only prim specs carry a specifier; variant set / variant specs
-            // are pure scaffolding.
-            if elem.spec_type == sdf::SpecType::Prim {
-                data.set_field(
-                    &elem.path,
-                    sdf::FieldKey::Specifier.as_str(),
-                    vt::Value::Specifier(sdf::Specifier::Over),
-                );
-            }
+    for elem in missing.into_iter().rev() {
+        add_to_token_vec(data, &parent, elem.child_key, &elem.child_name)?;
+        data.create_spec(elem.path.clone(), elem.spec_type);
+        // Only prim specs carry a specifier; variant set / variant specs are
+        // pure scaffolding.
+        if elem.spec_type == sdf::SpecType::Prim {
+            data.set_field(
+                &elem.path,
+                sdf::FieldKey::Specifier.as_str(),
+                vt::Value::Specifier(sdf::Specifier::Over),
+            );
         }
+        parent = elem.path;
     }
     Ok(())
 }
@@ -1578,16 +1651,14 @@ pub(crate) fn ensure_variant_set(
     Ok(())
 }
 
-/// One spec on the namespace chain from the pseudo-root down to an authoring
-/// target, in root → leaf order. A variant selection `{set=sel}` expands into
-/// two elements: the variant set spec (`/Prim{set=}`) registered under the
-/// owning prim's `variantSetChildren`, then the variant spec (`/Prim{set=sel}`)
-/// registered under the variant set's `variantChildren`.
+/// One spec on the namespace chain between the pseudo-root and an authoring
+/// target. A variant selection `{set=sel}` stands for two elements: the
+/// variant spec (`/Prim{set=sel}`) registered under the variant set's
+/// `variantChildren`, below the variant set spec (`/Prim{set=}`) registered
+/// under the owning prim's `variantSetChildren`.
 ///
-/// The parent is positional — every element's parent is the preceding element
-/// (or the pseudo-root for the first), so it isn't stored. `child_name` is kept
-/// because it is not recoverable from `path` for variant elements
-/// (`/Prim{set=}.name()` is `Prim{set=}`, not the set name `set`).
+/// The parent is positional — every element's parent is the next element up
+/// the chain (or the pseudo-root for a root prim), so it isn't stored.
 struct ChainElement {
     /// Path of the spec to ensure.
     path: sdf::Path,
@@ -1599,19 +1670,13 @@ struct ChainElement {
     child_name: String,
 }
 
-/// Validate that `target` is an authorable prim path and invoke `emit` for
-/// each of its components ([`sdf::Path::components`]) in root → leaf order.
+/// Validate that `target` is an authorable prim path.
 ///
 /// Adds the authoring rules on top of the shared prim-path grammar: `target`
 /// must be absolute, non-root, and non-property, every prim name and variant
 /// set / selection must be a USD identifier, and the whole path must parse (no
-/// malformed tail). Both [`require_prim_path`] (validate only, no allocation)
-/// and [`namespace_chain`] (build the spec chain) drive this, so they cannot
-/// drift apart.
-fn parse_prim_path(
-    target: &sdf::Path,
-    mut emit: impl FnMut(sdf::PathComponent<'_>),
-) -> Result<(), sdf::AuthoringError> {
+/// malformed tail). Allocates nothing.
+fn require_prim_path(target: &sdf::Path) -> Result<(), sdf::AuthoringError> {
     let invalid = |reason: &'static str| sdf::AuthoringError::InvalidPath {
         path: target.clone(),
         reason,
@@ -1640,7 +1705,6 @@ fn parse_prim_path(
                 }
             }
         }
-        emit(component);
     }
     if !components.remainder().is_empty() {
         return Err(invalid("malformed prim path"));
@@ -1648,67 +1712,64 @@ fn parse_prim_path(
     Ok(())
 }
 
-/// The specs [`ensure_prim_chain`] makes sure of for `target`, root-most
-/// first, each with the spec type it creates where the layer holds none: a
-/// prim, a variant set or a variant. What an authoring plan predicts a prim
-/// write will create, read from the rule that creates it.
+/// The specs [`ensure_prim_chain`] makes sure of for `target`, `target`
+/// first and then each one above it, each with the spec type it creates where
+/// the layer holds none: a prim, a variant set or a variant. What an
+/// authoring plan predicts a prim write will create, read from the rule that
+/// creates it.
 pub(crate) fn prim_chain(
     target: &sdf::Path,
-) -> Result<impl DoubleEndedIterator<Item = (sdf::Path, sdf::SpecType)>, sdf::AuthoringError> {
-    Ok(namespace_chain(target)?
-        .into_iter()
-        .map(|element| (element.path, element.spec_type)))
+) -> Result<impl Iterator<Item = (sdf::Path, sdf::SpecType)>, sdf::AuthoringError> {
+    Ok(chain_up(target)?.map(|element| (element.path, element.spec_type)))
 }
 
-/// Decompose `target` — a prim path that may contain `{set=sel}` variant
-/// selections — into the ordered chain of specs that must exist for it to be
-/// authorable. Validation and grammar live in [`parse_prim_path`].
-fn namespace_chain(target: &sdf::Path) -> Result<Vec<ChainElement>, sdf::AuthoringError> {
-    let mut elems = Vec::new();
-    let mut cursor = sdf::Path::abs_root();
-
-    parse_prim_path(target, |component| match component {
-        sdf::PathComponent::Prim(name) => {
-            let path = cursor.append_child(name).expect("name validated as an identifier");
-            elems.push(ChainElement {
-                path: path.clone(),
-                spec_type: sdf::SpecType::Prim,
-                child_key: sdf::ChildrenKey::PrimChildren,
-                child_name: name.to_owned(),
-            });
-            cursor = path;
+/// The chain of specs that must exist for `target` — a prim path that may
+/// contain `{set=sel}` variant selections — to be authorable, `target` first
+/// and the root prim last, each made as it is reached. Validation and grammar
+/// live in [`require_prim_path`].
+fn chain_up(target: &sdf::Path) -> Result<impl Iterator<Item = ChainElement>, sdf::AuthoringError> {
+    require_prim_path(target)?;
+    let element = |path: sdf::Path| {
+        let (spec_type, child_key, child_name) = match path.variant_selection() {
+            Some((set, "")) => (sdf::SpecType::VariantSet, sdf::ChildrenKey::VariantSetChildren, set),
+            Some((_, selection)) => (sdf::SpecType::Variant, sdf::ChildrenKey::VariantChildren, selection),
+            None => (
+                sdf::SpecType::Prim,
+                sdf::ChildrenKey::PrimChildren,
+                path.name().expect("validated by require_prim_path"),
+            ),
+        };
+        let child_name = child_name.to_owned();
+        ChainElement {
+            path,
+            spec_type,
+            child_key,
+            child_name,
         }
-        sdf::PathComponent::Variant { set, selection } => {
-            elems.push(ChainElement {
-                path: cursor
-                    .append_variant_selection(set, "")
-                    .expect("validated by parse_prim_path"),
-                spec_type: sdf::SpecType::VariantSet,
-                child_key: sdf::ChildrenKey::VariantSetChildren,
-                child_name: set.to_owned(),
-            });
-            let variant_path = cursor
-                .append_variant_selection(set, selection)
-                .expect("validated by parse_prim_path");
-            elems.push(ChainElement {
-                path: variant_path.clone(),
-                spec_type: sdf::SpecType::Variant,
-                child_key: sdf::ChildrenKey::VariantChildren,
-                child_name: selection.to_owned(),
-            });
-            cursor = variant_path;
+    };
+    let up = move |elem: &ChainElement| {
+        // A variant sits under its variant set, which sits under the prim.
+        if elem.spec_type == sdf::SpecType::Variant
+            && let Some((set, _)) = elem.path.variant_selection()
+        {
+            let prim = elem.path.parent().expect("a variant qualifies a prim");
+            return Some(element(
+                prim.append_variant_selection(set, "")
+                    .expect("validated by require_prim_path"),
+            ));
         }
-    })?;
-    Ok(elems)
+        elem.path.parent().filter(|parent| !parent.is_abs_root()).map(element)
+    };
+    Ok(iter::successors(Some(element(target.clone())), up))
 }
 
 /// Insert `name` into the `TokenVec` field at `key` on the spec at `owner_path`,
 /// creating the field if absent. No-op if the name is already present.
 ///
-// TODO(perf): this clones the parent's whole child-name `TokenVec` per insert
-// (read-into-owned → push → write back), so registering N siblings is O(N^2).
-// An in-place `AbstractData` append hook (default clone-set, overridden by
-// `Data` to `spec_mut` + `Vec::push`) would make each registration O(1).
+// TODO(perf): the duplicate check scans the list, so registering N siblings
+// one by one compares O(N^2) names. A per-parent name index in the backend
+// would make it O(1), as would C++'s blind append for a spec that did not
+// exist, once no edit leaves a listed name without its spec.
 fn add_to_token_vec(
     data: &mut dyn sdf::AbstractData,
     owner_path: &sdf::Path,
@@ -1716,25 +1777,29 @@ fn add_to_token_vec(
     name: &str,
 ) -> Result<(), sdf::AuthoringError> {
     // A decode error must surface, not be mistaken for an absent field — the
-    // `None` arm overwrites, which would silently drop an undecodable child
-    // list on a lazy backend.
-    let existing = try_child_field(data, owner_path, key)?.map(Cow::into_owned);
-    match existing {
-        Some(vt::Value::TokenVec(mut v)) => {
-            if !v.iter().any(|n| *n == name) {
-                v.push(name.into());
-                data.set_field(owner_path, key.as_str(), vt::Value::TokenVec(v));
-            }
-        }
-        Some(_) => {
+    // append over an absent list starts a new one, which would silently drop an
+    // undecodable child list on a lazy backend.
+    let names = match try_child_field(data, owner_path, key)? {
+        Some(value) if !matches!(&*value, vt::Value::TokenVec(_)) => {
             return Err(sdf::AuthoringError::InvalidPath {
                 path: owner_path.clone(),
                 reason: "child-list field exists with non-TokenVec value",
             });
         }
-        None => {
-            data.set_field(owner_path, key.as_str(), vt::Value::TokenVec(vec![name.into()]));
-        }
+        names => names,
+    };
+    if let Some(vt::Value::TokenVec(held)) = names.as_deref()
+        && held.iter().any(|n| *n == name)
+    {
+        return Ok(());
+    }
+    // A list the backend decoded for this read is extended and written back;
+    // one it holds is appended to in place.
+    if let Some(Cow::Owned(vt::Value::TokenVec(mut held))) = names {
+        held.push(name.into());
+        data.set_field(owner_path, key.as_str(), vt::Value::TokenVec(held));
+    } else {
+        data.push_child(owner_path, key.as_str(), name.into())?;
     }
     Ok(())
 }
@@ -1819,9 +1884,67 @@ pub(crate) fn remove_spec(data: &mut dyn sdf::AbstractData, path: &sdf::Path) ->
         }
         _ => return Ok(false),
     };
-    data.erase_spec(path);
-    remove_from_token_vec(data, &owner, child_key, &name)?;
+    erase_child(data, path, &owner, child_key, &name)?;
     Ok(true)
+}
+
+/// Erase the spec at `path` and drop `name` from its owner's `key` list, the
+/// last step of every removal.
+fn erase_child(
+    data: &mut dyn sdf::AbstractData,
+    path: &sdf::Path,
+    owner: &sdf::Path,
+    key: sdf::ChildrenKey,
+    name: &str,
+) -> Result<(), sdf::AuthoringError> {
+    data.erase_spec(path);
+    remove_from_token_vec(data, owner, key, name)
+}
+
+/// Remove the prim spec at `path`, then each ancestor in turn, while it is an
+/// inert `over`: one holding no field besides its specifier, so no children
+/// either, whose specifier is `over` or not authored (C++
+/// `SdfLayer::_RemoveInertToRootmost` with `SdfLayer::_IsInert`). A defining
+/// prim, a variant spec or the pseudo-root ends the walk.
+pub(crate) fn remove_inert(data: &mut dyn sdf::AbstractData, path: &sdf::Path) -> Result<(), sdf::AuthoringError> {
+    let mut path = path.clone();
+    loop {
+        let (Some(parent), Some(name)) = (path.parent(), path.name()) else {
+            return Ok(());
+        };
+        if !is_inert_prim(data, &path)? {
+            return Ok(());
+        }
+        // An inert prim holds no children to erase with it.
+        erase_child(data, &path, &parent, sdf::ChildrenKey::PrimChildren, name)?;
+        path = parent;
+    }
+}
+
+/// Whether the spec at `path` is a prim holding nothing but a specifier of
+/// `over`, the fallback when it holds none.
+fn is_inert_prim(data: &dyn sdf::AbstractData, path: &sdf::Path) -> Result<bool, sdf::AuthoringError> {
+    let specifier = sdf::FieldKey::Specifier.as_str();
+    if data.spec_type(path) != Some(sdf::SpecType::Prim)
+        || data
+            .list_fields(path)
+            .is_some_and(|fields| !holds_only_required(&fields, false))
+    {
+        return Ok(false);
+    }
+    Ok(matches!(
+        data.try_field(path, specifier)?.as_deref(),
+        None | Some(vt::Value::Specifier(sdf::Specifier::Over))
+    ))
+}
+
+/// Whether a prim holding `fields` holds nothing but the `specifier` every
+/// prim requires, its child names aside when `ignore_children`: the field
+/// test of C++ `SdfLayer::_IsInert`.
+pub(crate) fn holds_only_required(fields: &[String], ignore_children: bool) -> bool {
+    fields
+        .iter()
+        .all(|field| field == sdf::FieldKey::Specifier.as_str() || (ignore_children && sdf::is_children_field(field)))
 }
 
 /// Verify that an authored child-list field is either absent or a `TokenVec`.
@@ -1848,16 +1971,6 @@ fn try_child_field<'a>(
     key: sdf::ChildrenKey,
 ) -> Result<Option<Cow<'a, vt::Value>>, sdf::AuthoringError> {
     Ok(data.try_field(path, key.as_str())?)
-}
-
-/// Validate that `path` is an absolute, non-root, non-property path suitable
-/// for prim authoring. Each prim component must be a USD identifier, optionally
-/// carrying `{set=sel}` variant selections whose set and selection names are
-/// themselves identifiers. Shares [`parse_prim_path`] with [`namespace_chain`]
-/// so the accepted grammar stays in lock-step, but allocates nothing — it
-/// drives the parser with a no-op rather than building the spec chain.
-fn require_prim_path(path: &sdf::Path) -> Result<(), sdf::AuthoringError> {
-    parse_prim_path(path, |_| {})
 }
 
 /// Whether the spec at `path` is a prim spec or a variant spec, which is viewed
@@ -2584,5 +2697,71 @@ pub(crate) mod tests {
     fn over_variant_set_refused() {
         let mut data = Data::new();
         assert!(PrimSpecMut::over(&mut data, "/Mat{look=}").is_err());
+    }
+
+    /// A chain made below a spec the data already holds leaves that spec as
+    /// it is and lists the first new name after its children, once.
+    #[test]
+    fn chain_below_existing() -> Result<(), sdf::AuthoringError> {
+        let names = |data: &Data, path: &str, key: sdf::ChildrenKey| {
+            data.try_field(&sdf::path(path).expect("valid path"), key.as_str())
+                .expect("decodes")
+                .map(|value| value.into_owned().try_as_token_vec().expect("a name list"))
+        };
+        let tokens = |names: &[&str]| Some(names.iter().map(|n| tf::Token::from(*n)).collect::<Vec<_>>());
+        let mut data = Data::rooted();
+        PrimSpecMut::new(&mut data, "/A", sdf::Specifier::Def, "Xform")?;
+        PrimSpecMut::new(&mut data, "/A/X", sdf::Specifier::Def, "")?;
+        PrimSpecMut::new(&mut data, "/A/B/C", sdf::Specifier::Def, "Scope")?;
+        PrimSpecMut::new(&mut data, "/A/B/D", sdf::Specifier::Class, "")?;
+
+        let specifier = |data: &Data, path: &str| {
+            PrimSpecRef::get(data as &dyn AbstractData, sdf::path(path).expect("valid path"))
+                .expect("a prim spec")
+                .specifier()
+        };
+        assert_eq!(specifier(&data, "/A"), Some(sdf::Specifier::Def));
+        assert!(data.has_field(&sdf::path("/A")?, sdf::FieldKey::TypeName.as_str()));
+        assert_eq!(specifier(&data, "/A/B"), Some(sdf::Specifier::Over));
+        assert_eq!(specifier(&data, "/A/B/C"), Some(sdf::Specifier::Def));
+        assert_eq!(specifier(&data, "/A/B/D"), Some(sdf::Specifier::Class));
+        assert_eq!(names(&data, "/", sdf::ChildrenKey::PrimChildren), tokens(&["A"]));
+        assert_eq!(names(&data, "/A", sdf::ChildrenKey::PrimChildren), tokens(&["X", "B"]));
+        assert_eq!(
+            names(&data, "/A/B", sdf::ChildrenKey::PrimChildren),
+            tokens(&["C", "D"])
+        );
+
+        // Below a variant set that holds another variant.
+        PrimSpecMut::new(&mut data, "/A{v=a}P", sdf::Specifier::Def, "")?;
+        PrimSpecMut::new(&mut data, "/A{v=b}Q/R", sdf::Specifier::Def, "")?;
+        assert_eq!(data.spec_type(&sdf::path("/A{v=b}")?), Some(sdf::SpecType::Variant));
+        assert_eq!(names(&data, "/A", sdf::ChildrenKey::VariantSetChildren), tokens(&["v"]));
+        assert_eq!(
+            names(&data, "/A{v=}", sdf::ChildrenKey::VariantChildren),
+            tokens(&["a", "b"])
+        );
+        assert_eq!(names(&data, "/A{v=b}", sdf::ChildrenKey::PrimChildren), tokens(&["Q"]));
+        assert_eq!(names(&data, "/A{v=b}Q", sdf::ChildrenKey::PrimChildren), tokens(&["R"]));
+        assert_eq!(specifier(&data, "/A{v=b}Q"), Some(sdf::Specifier::Over));
+        Ok(())
+    }
+
+    /// A chain that meets a spec of another kind than its path asks for is
+    /// refused and writes nothing.
+    #[test]
+    fn chain_wrong_kind() -> Result<(), sdf::AuthoringError> {
+        let mut data = Data::rooted();
+        PrimSpecMut::new(&mut data, "/A", sdf::Specifier::Def, "")?;
+        data.create_spec(sdf::path("/A/B")?, sdf::SpecType::Attribute);
+        let before = Data::from_abstract(&data).expect("copies");
+        assert!(PrimSpecMut::new(&mut data, "/A/B/C", sdf::Specifier::Def, "").is_err());
+        assert_eq!(format!("{:?}", data.spec_paths()), format!("{:?}", before.spec_paths()));
+        assert_eq!(
+            data.try_field(&sdf::path("/A")?, sdf::ChildrenKey::PrimChildren.as_str())
+                .expect("decodes"),
+            None
+        );
+        Ok(())
     }
 }

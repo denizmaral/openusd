@@ -26,7 +26,7 @@ use crate::SchemaError;
 /// // One color for each of two faces.
 /// let color = mesh.create_display_color_primvar(Interpolation::Uniform, None)?;
 /// color
-///     .into_attribute()
+///     .attribute()
 ///     .set(vt::Value::Vec3fVec(vec![gf::vec3f(1.0, 0.0, 0.0), gf::vec3f(0.0, 0.0, 1.0)]))?;
 ///
 /// assert_eq!(mesh.display_color_primvar().interpolation()?, Interpolation::Uniform);
@@ -178,7 +178,7 @@ mod tests {
         let stage = crate::tests::stage("anon.usda")?;
         let mesh = Mesh::define(&stage, "/Mesh")?;
 
-        let commits = crate::tests::commits(&stage);
+        let (commits, _sink) = crate::tests::commits(&stage);
         let color = mesh.create_display_color_primvar(None, None)?;
         assert_eq!(commits.get(), 1);
         assert!(!color.attribute().property_stack()?.is_empty());

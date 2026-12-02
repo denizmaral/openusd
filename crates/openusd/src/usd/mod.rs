@@ -48,7 +48,7 @@ pub use core_schemas::{
 pub use diff::{ApplyMode, Diff, Edit, FieldValue, Place};
 pub use editor::{NamespaceEditError, NamespaceEditor};
 pub use flatten::FlattenAssets;
-pub use interp::{InterpolationType, bracketing_time_samples};
+pub use interp::InterpolationType;
 pub use list_edit::{IntoItem, ListEdit, ListItem, ListPosition};
 pub use model_api::KindValidation;
 pub use object::{Object, Property};
@@ -65,10 +65,13 @@ pub use schema_registry::{
     ApplyApiError, FamilySource, MetadataField, SchemaInfo, SchemaRegistry, SchemaRegistryBuilder, SchemaRegistryError,
     Schematics, VersionFilter,
 };
-pub use sink::{CommittedChange, PendingChange, Provenance, Resynced, StageSink, StageSinkId};
+pub use sink::{
+    Cause, CommittedChange, EntryId, Interests, ObjectChanges, ObjectCoverage, ObjectsChanged, ObjectsSink, PathChange,
+    PendingChange, Provenance, StageSink, Subscription,
+};
 pub use stage::{
     ComposedStatus, EditContext, EditTarget, EditTargetArc, InitialLoadSet, LoadPolicy, PrimPredicate, PrimStatus,
-    Stage, StageAuthoringError, StageBuilder, TypeConflict, WeakStage,
+    Stage, StageAuthoringError, StageBuilder, StageBuilderError, TypeConflict, WeakStage,
 };
 
 /// The core `usd` family, generated from OpenUSD's own `usd/schema.usda` and

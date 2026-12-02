@@ -36,7 +36,7 @@
 //! # fn main() -> openusd::Result<()> {
 //! // Producer: record every committed edit as a transferable diff.
 //! let producer = ReplayStage::from(Stage::builder().in_memory("producer.usda")?);
-//! producer.define_prim("/World")?.set_type_name("Xform")?;
+//! producer.define_typed_prim("/World", "Xform")?;
 //!
 //! // Consumer: replay each recorded diff through its own edit target.
 //! let mirror = Stage::builder().in_memory("mirror.usda")?;
@@ -65,6 +65,9 @@ use super::stage::{EditTarget, Stage, StageAuthoringError};
 /// process-local.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Diff {
+    /// The layer the edit landed on, which [`ApplyMode::SourceLayer`]
+    /// replays the diff onto.
+    pub layer: sdf::LayerKey,
     /// The operations describing the edit, in the change record's order. This
     /// is what a replay interprets: only paths listed here are authored at
     /// the destination. Namespace scaffolding (ancestor `over`s, variant
@@ -191,6 +194,11 @@ pub enum ApplyMode<'a> {
     /// whose composition reaches the layer differently sees notice paths in
     /// the producer's namespace, not its own.
     ExactLayer(&'a str),
+    /// [`ExactLayer`](Self::ExactLayer) onto the layer the diff names
+    /// ([`Diff::layer`]): the stage's layer at its location, which tells it
+    /// apart from another layer sharing its identifier, else the one its
+    /// identifier names, for a stage that reads the layer from elsewhere.
+    SourceLayer,
     /// Retarget the edit through the stage's current edit target: every
     /// operation path is lifted to composed stage namespace through the
     /// diff's own [`Diff::mapping`], then mapped into the target layer's
@@ -223,13 +231,14 @@ pub(super) fn forward_diff(stage: &Stage, objects: &CommittedChange<'_>) -> Resu
     let mapping = objects.provenance.mapping();
     let layers = stage.current_view();
     let mut diffs = Vec::new();
-    for (layer_identifier, change_list) in objects.layer_changes {
-        let Some(layer_id) = layers.id_of(layer_identifier) else {
+    for (layer, change_list) in objects.layer_changes {
+        let Some(layer_id) = layers.id_at(&layer.location) else {
             continue;
         };
         let edits = forward_edits(layers.layer(layer_id).data(), change_list)?;
         if !edits.is_empty() {
             diffs.push(Diff {
+                layer: layer.clone(),
                 edits,
                 mapping: mapping.cloned(),
             });
@@ -274,7 +283,7 @@ fn forward_edits(src: &dyn sdf::AbstractData, change_list: &sdf::ChangeList) -> 
             if entry.flags.intersects(sdf::ChangeFlags::ADD) {
                 edits.push(spec_create_edit(src, &mut places, path, spec_type)?);
             } else {
-                for field in entry.authored_fields() {
+                for field in entry.net_fields() {
                     edits.push(field_op(src, path, spec_type, field)?);
                 }
             }
@@ -326,9 +335,9 @@ pub(super) fn inverse_diff(change: &PendingChange<'_>) -> Result<Vec<Edit>> {
                 edits.push(spec_create_edit(base, &mut places, path, spec_type)?);
             }
         } else if let Some(spec_type) = base_type {
-            // Field-level edits on a surviving spec: restore each touched field
+            // Field-level edits on a surviving spec: restore each changed field
             // to its base value, or erase it when the base did not hold it.
-            for field in entry.authored_fields() {
+            for field in entry.net_fields() {
                 edits.push(field_op(base, path, spec_type, field)?);
             }
         }
@@ -459,7 +468,7 @@ impl Stage {
     /// interpreted — creations and set fields authoring their recorded values,
     /// removals and erasures applied destructively. The whole
     /// replay drains as a single edit, delivering one
-    /// [`CommittedChange`](super::CommittedChange) to the stage's sinks and
+    /// [`CommittedChange`] to the stage's sinks and
     /// invalidating composition for every path it touched.
     ///
     /// `mode` selects where and in which namespace the diff lands — exact
@@ -479,25 +488,30 @@ impl Stage {
     /// applied. An operation that fails mid-batch rolls the overlay back, so the
     /// live layer — and any cached composition state — is left untouched.
     ///
-    /// `apply_diff` fires this stage's own [`CommittedChange`](super::CommittedChange).
+    /// `apply_diff` fires this stage's own [`CommittedChange`].
     /// A bidirectional mirror that feeds those changes back to the origin must
     /// tag or suppress the echo itself — that is an application-level concern
     /// this method does not arbitrate.
     pub fn apply_diff(&self, diff: &Diff, mode: ApplyMode<'_>) -> Result<(), StageAuthoringError> {
         self.settle()?;
         match mode {
-            ApplyMode::ExactLayer(identifier) => {
-                let layer_id = self
-                    .layers()
-                    .id_of(identifier)
-                    .ok_or_else(|| StageAuthoringError::LayerNotFound {
-                        layer: identifier.to_string(),
-                    })?;
-                // The replay authors at the diff's layer-namespace paths, so
-                // the diff's own mapping is what carries the resulting notice
-                // paths back to composed stage namespace — e.g. a
-                // variant-produced diff resyncs `/Prim/child`, not
-                // `/Prim{set=sel}child`.
+            ApplyMode::ExactLayer(_) | ApplyMode::SourceLayer => {
+                let layers = self.layers();
+                let layer_id = match mode {
+                    ApplyMode::ExactLayer(identifier) => layers.id_of(identifier),
+                    _ => layers
+                        .id_at(&diff.layer.location)
+                        .or_else(|| layers.id_of(&diff.layer.identifier)),
+                };
+                drop(layers);
+                let layer_id = layer_id.ok_or_else(|| StageAuthoringError::LayerNotFound {
+                    layer: match mode {
+                        ApplyMode::ExactLayer(identifier) => identifier.to_string(),
+                        _ => diff.layer.identifier.clone(),
+                    },
+                })?;
+                // The replay authors at the diff's layer-namespace paths,
+                // and carries the diff's own mapping as its provenance.
                 self.author_on_layer(layer_id, diff.mapping.as_ref(), |layer| {
                     apply_edits_verbatim(layer, &diff.edits)
                 })
@@ -988,7 +1002,7 @@ pub(crate) mod tests {
 
     use super::super::sink::Provenance;
     use super::*;
-    use crate::usd::{EditTargetArc, TimeCode};
+    use crate::usd::{EditTargetArc, ObjectsChanged, ObjectsSink, Subscription, TimeCode};
 
     fn in_memory_stage() -> Result<Stage> {
         Stage::builder().in_memory("anon.usda")
@@ -1018,6 +1032,7 @@ pub(crate) mod tests {
             stage.define_prim(child)?;
         }
         let diff = Diff {
+            layer: sdf::LayerKey::default(),
             edits: vec![Edit::SetField {
                 path: sdf::path("/W")?,
                 spec_type: sdf::SpecType::Prim,
@@ -1052,14 +1067,13 @@ pub(crate) mod tests {
         let mut change_list = sdf::ChangeList::new();
         change_list.entry_mut(&size).flags |= sdf::ChangeFlags::REMOVE_PROPERTY;
         let provenance = Provenance::LocalStack;
-        let layer_changes = [(root.clone(), change_list.clone())];
+        let key = sdf::LayerKey {
+            identifier: root.clone(),
+            location: stage.root_layer().location().to_owned(),
+        };
+        let layer_changes = [(key.clone(), change_list)];
         let change = CommittedChange {
-            resynced: &[],
-            recomposed: &[],
-            changed_info_only: std::slice::from_ref(&size),
-            asset_paths_resynced: &[],
-            layer_identifier: &root,
-            change_list: &change_list,
+            layer: &key,
             layer_changes: &layer_changes,
             provenance: &provenance,
             generation: 0,
@@ -1110,7 +1124,7 @@ pub(crate) mod tests {
         stage.define_prim("/World")?;
         stage.create_attribute("/World.target", "double")?;
         let attr = stage.create_attribute("/World.size", "double")?;
-        let attr = attr.set_connections([sdf::Path::new("/World.target")?])?;
+        attr.set_connections([sdf::Path::new("/World.target")?])?;
         // Field name erased on /World.size, captured from the diff's edits.
         let erased: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let _id = {
@@ -1132,12 +1146,11 @@ pub(crate) mod tests {
     }
 
     /// Install a sink on `stage` that derives a forward [`Diff`] from every
-    /// committed edit, collecting them for a mirror to replay. The sink stays
-    /// installed for the stage's lifetime (the returned
-    /// [`StageSinkId`](super::StageSinkId) is unused).
-    fn capture_diffs(stage: &Stage) -> Rc<RefCell<Vec<Diff>>> {
+    /// committed edit, collecting them for a mirror to replay, while the
+    /// returned subscription lives.
+    fn capture_diffs(stage: &Stage) -> (Rc<RefCell<Vec<Diff>>>, Subscription) {
         let diffs: Rc<RefCell<Vec<Diff>>> = Rc::new(RefCell::new(Vec::new()));
-        {
+        let sink = {
             let diffs = diffs.clone();
             stage
                 .add_sink(move |stage: &Stage, change: &CommittedChange<'_>| {
@@ -1145,9 +1158,9 @@ pub(crate) mod tests {
                         .borrow_mut()
                         .extend(forward_diff(stage, change).expect("forward diff"));
                 })
-                .unwrap();
-        }
-        diffs
+                .unwrap()
+        };
+        (diffs, sink)
     }
 
     /// Replaying every diff a listener captures from stage A onto stage B
@@ -1156,7 +1169,7 @@ pub(crate) mod tests {
     #[test]
     fn apply_diff_roundtrip() -> Result<()> {
         let a = in_memory_stage()?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         a.define_prim("/World")?.set_type_name("Xform")?;
         a.define_prim("/World/Mesh")?.set_type_name("Mesh")?;
         a.create_attribute("/World/Mesh.size", "double")?.set(2.0_f64)?;
@@ -1177,12 +1190,12 @@ pub(crate) mod tests {
     #[test]
     fn apply_diff_removal() -> Result<()> {
         let a = in_memory_stage()?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         a.define_prim("/World")?;
         a.define_prim("/World/Doomed")?;
         a.define_prim("/World/Target")?;
         let attr = a.create_attribute("/World.size", "double")?;
-        let attr = attr.set_connections([sdf::Path::new("/World/Target.size")?])?;
+        attr.set_connections([sdf::Path::new("/World/Target.size")?])?;
         assert!(a.remove_prim("/World/Doomed")?);
         attr.clear_connections()?;
 
@@ -1215,7 +1228,7 @@ pub(crate) mod tests {
     #[test]
     fn apply_diff_into_variant() -> Result<()> {
         let a = in_memory_stage()?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         a.define_prim("/Prim")?.set_type_name("Xform")?;
         a.define_prim("/Prim/child")?;
         a.create_attribute("/Prim/child.out", "double")?
@@ -1269,13 +1282,13 @@ pub(crate) mod tests {
     /// embedded connection paths translated into the arc source.
     #[test]
     fn apply_diff_into_reference_arc() -> Result<()> {
-        let a = Stage::open(&fixture_path("ref_external.usda"))?;
-        let diffs = capture_diffs(&a);
+        let a = Stage::open(fixture_path("ref_external.usda"))?;
+        let (diffs, _sink) = capture_diffs(&a);
         a.define_prim("/World/MyPrim/added")?;
         a.create_attribute("/World/MyPrim/added.out", "double")?
             .set_connections(["/World/MyPrim/Child.in"])?;
 
-        let b = Stage::open(&fixture_path("ref_external.usda"))?;
+        let b = Stage::open(fixture_path("ref_external.usda"))?;
         let target = b.edit_target_for_node(&sdf::path("/World/MyPrim")?, EditTargetArc::Reference)?;
         let _ctx = b.edit_context(target)?;
         for diff in diffs.borrow().iter() {
@@ -1306,6 +1319,7 @@ pub(crate) mod tests {
         stage.define_prim("/a")?;
         let root = stage.root_layer().identifier().to_string();
         let diff = Diff {
+            layer: sdf::LayerKey::default(),
             edits: vec![prim_create("/W/child", None)?, prim_create("/W", Some(Place::First))?],
             mapping: None,
         };
@@ -1325,6 +1339,7 @@ pub(crate) mod tests {
         }
         let root = stage.root_layer().identifier().to_string();
         let diff = Diff {
+            layer: sdf::LayerKey::default(),
             edits: vec![create(
                 "/P.b",
                 sdf::SpecType::Relationship,
@@ -1342,6 +1357,7 @@ pub(crate) mod tests {
 
         // One with no place keeps the place the destination gave it.
         let diff = Diff {
+            layer: sdf::LayerKey::default(),
             edits: vec![Edit::Create {
                 path: sdf::path("/P.b")?,
                 spec_type: sdf::SpecType::Attribute,
@@ -1363,6 +1379,7 @@ pub(crate) mod tests {
     #[test]
     fn apply_diff_place_through_reference() -> Result<()> {
         let diff = Diff {
+            layer: sdf::LayerKey::default(),
             edits: vec![
                 prim_create("/World/MyPrim/later", Some(Place::After("Child".into())))?,
                 prim_create("/World/MyPrim/added", Some(Place::First))?,
@@ -1370,7 +1387,7 @@ pub(crate) mod tests {
             ],
             mapping: None,
         };
-        let b = Stage::open(&fixture_path("ref_external.usda"))?;
+        let b = Stage::open(fixture_path("ref_external.usda"))?;
         let target = b.edit_target_for_node(&sdf::path("/World/MyPrim")?, EditTargetArc::Reference)?;
         let _ctx = b.edit_context(target)?;
         b.apply_diff(&diff, ApplyMode::CurrentEditTarget)?;
@@ -1390,7 +1407,7 @@ pub(crate) mod tests {
             root_a,
             sdf::path("/Prim{set=sel}")?,
         )?)?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         a.define_typed_prim("/Prim/child", "Scope")?;
 
         let b = in_memory_stage()?;
@@ -1433,7 +1450,7 @@ pub(crate) mod tests {
             root_a,
             sdf::path("/Prim{set=sel}")?,
         )?)?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         a.define_typed_prim("/Prim/child", "Scope")?;
 
         // Encode: nothing in the diff is process-local. Paths and field names
@@ -1477,6 +1494,7 @@ pub(crate) mod tests {
             };
             b.apply_diff(
                 &Diff {
+                    layer: sdf::LayerKey::default(),
                     edits: edits.clone(),
                     mapping,
                 },
@@ -1504,7 +1522,7 @@ pub(crate) mod tests {
             root,
             sdf::path("/Prim{set=sel}")?,
         )?)?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         a.define_prim("/Prim/child")?;
 
         let b = in_memory_stage()?;
@@ -1525,11 +1543,11 @@ pub(crate) mod tests {
     /// any spec is authored.
     #[test]
     fn apply_diff_outside_arc() -> Result<()> {
-        let a = Stage::open(&fixture_path("ref_external.usda"))?;
-        let diffs = capture_diffs(&a);
+        let a = Stage::open(fixture_path("ref_external.usda"))?;
+        let (diffs, _sink) = capture_diffs(&a);
         a.define_prim("/Elsewhere")?;
 
-        let b = Stage::open(&fixture_path("ref_external.usda"))?;
+        let b = Stage::open(fixture_path("ref_external.usda"))?;
         let target = b.edit_target_for_node(&sdf::path("/World/MyPrim")?, EditTargetArc::Reference)?;
         let _ctx = b.edit_context(target)?;
         assert!(matches!(
@@ -1545,11 +1563,11 @@ pub(crate) mod tests {
     /// enters the edit list at all.
     #[test]
     fn apply_diff_keeps_bare_over() -> Result<()> {
-        let a = Stage::open(&fixture_path("ref_external.usda"))?;
-        let diffs = capture_diffs(&a);
+        let a = Stage::open(fixture_path("ref_external.usda"))?;
+        let (diffs, _sink) = capture_diffs(&a);
         a.override_prim("/World/MyPrim/bare")?;
 
-        let b = Stage::open(&fixture_path("ref_external.usda"))?;
+        let b = Stage::open(fixture_path("ref_external.usda"))?;
         let target = b.edit_target_for_node(&sdf::path("/World/MyPrim")?, EditTargetArc::Reference)?;
         let _ctx = b.edit_context(target)?;
         for diff in diffs.borrow().iter() {
@@ -1591,7 +1609,7 @@ pub(crate) mod tests {
         // target, so the diff carries `/Source.x` keyed at source time 5 plus the
         // arc mapping with its offset.
         let a = reference_stage()?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         {
             let target = a.edit_target_for_node(&sdf::path("/Prim")?, EditTargetArc::Reference)?;
             let _ctx = a.edit_context(target)?;
@@ -1651,7 +1669,7 @@ pub(crate) mod tests {
         // The producer authors stage value 20 through its own arc target, so
         // the diff carries `/Source.t` holding source-frame 10.
         let a = reference_stage()?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         {
             let target = a.edit_target_for_node(&sdf::path("/Prim")?, EditTargetArc::Reference)?;
             let _ctx = a.edit_context(target)?;
@@ -1694,6 +1712,7 @@ pub(crate) mod tests {
         // A prim spec at a property path is unauthorable, and it sorts after
         // `/A`, so a non-atomic replay would author `/A` before failing on it.
         let diff = Diff {
+            layer: sdf::LayerKey::default(),
             edits: vec![
                 Edit::Create {
                     path: sdf::path("/A")?,
@@ -1726,7 +1745,7 @@ pub(crate) mod tests {
     fn apply_diff_attr_needs_type() -> Result<()> {
         let a = in_memory_stage()?;
         a.create_attribute("/Prim.x", "double")?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         a.attribute("/Prim.x")?.set(2.0_f64)?;
 
         let b = in_memory_stage()?;
@@ -1744,7 +1763,7 @@ pub(crate) mod tests {
     #[test]
     fn apply_diff_removes_variant_opinions() -> Result<()> {
         let a = in_memory_stage()?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         a.define_prim("/Prim")?.set_type_name("Xform")?;
         a.define_prim("/Prim/child")?;
 
@@ -1786,12 +1805,12 @@ pub(crate) mod tests {
     /// layer, where composition could map it onto an unrelated prim.
     #[test]
     fn apply_diff_value_outside_arc() -> Result<()> {
-        let a = Stage::open(&fixture_path("ref_external.usda"))?;
-        let diffs = capture_diffs(&a);
+        let a = Stage::open(fixture_path("ref_external.usda"))?;
+        let (diffs, _sink) = capture_diffs(&a);
         a.create_attribute("/World/MyPrim/added.out", "double")?
             .set_connections(["/Elsewhere.in"])?;
 
-        let b = Stage::open(&fixture_path("ref_external.usda"))?;
+        let b = Stage::open(fixture_path("ref_external.usda"))?;
         let target = b.edit_target_for_node(&sdf::path("/World/MyPrim")?, EditTargetArc::Reference)?;
         let _ctx = b.edit_context(target)?;
         let replay = diffs
@@ -1808,7 +1827,7 @@ pub(crate) mod tests {
     #[test]
     fn apply_diff_create_replaces() -> Result<()> {
         let a = in_memory_stage()?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         a.define_prim("/Prim")?;
 
         let b = in_memory_stage()?;
@@ -1829,7 +1848,7 @@ pub(crate) mod tests {
     fn apply_diff_create_replaces_variant() -> Result<()> {
         // The first mirror window routes a kind opinion onto the variant spec.
         let a = in_memory_stage()?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         a.define_prim("/Prim")?.set_kind("component")?;
 
         let b = in_memory_stage()?;
@@ -1848,7 +1867,7 @@ pub(crate) mod tests {
         // A fresh producer's create of `/Prim` carries no kind; its whole
         // state replaces the variant spec's prim-level opinions on replay.
         let fresh = in_memory_stage()?;
-        let fresh_diffs = capture_diffs(&fresh);
+        let (fresh_diffs, _fresh_sink) = capture_diffs(&fresh);
         fresh.define_prim("/Prim")?;
         for diff in fresh_diffs.borrow().iter() {
             b.apply_diff(diff, ApplyMode::CurrentEditTarget)?;
@@ -1863,7 +1882,7 @@ pub(crate) mod tests {
     fn apply_diff_create_replaces_kind() -> Result<()> {
         let a = in_memory_stage()?;
         a.define_prim("/Prim")?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         a.create_attribute("/Prim.x", "double")?;
 
         let b = in_memory_stage()?;
@@ -1883,7 +1902,7 @@ pub(crate) mod tests {
     fn apply_diff_merges_fields() -> Result<()> {
         let a = in_memory_stage()?;
         a.define_prim("/Prim")?.set_type_name("Xform")?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         a.prim("/Prim")?.set_kind("component")?;
 
         // The consumer holds its own typeName opinion; replaying the kind-only
@@ -1908,8 +1927,10 @@ pub(crate) mod tests {
     }
 
     /// An exact replay of a variant-produced diff reports composed stage paths
-    /// in its own change notice — the diff's mapping translates the authored
-    /// layer paths back — so a chained mirror sees the right namespace.
+    /// in its own change notice, the prims that compose the authored variant
+    /// paths, so a chained mirror sees the right namespace. The
+    /// replay adds the variant set to `/Prim`, which resyncs it, as C++
+    /// `DidChangePrimVariantSets` does.
     #[test]
     fn apply_diff_exact_notice_paths() -> Result<()> {
         let a = in_memory_stage()?;
@@ -1919,7 +1940,7 @@ pub(crate) mod tests {
             root_a,
             sdf::path("/Prim{set=sel}")?,
         )?)?;
-        let diffs = capture_diffs(&a);
+        let (diffs, _sink) = capture_diffs(&a);
         a.define_prim("/Prim/child")?;
 
         let b = in_memory_stage()?;
@@ -1927,15 +1948,15 @@ pub(crate) mod tests {
         let resynced: Rc<RefCell<Vec<sdf::Path>>> = Rc::new(RefCell::new(Vec::new()));
         let _id = {
             let resynced = resynced.clone();
-            b.add_sink(move |_: &Stage, change: &CommittedChange<'_>| {
+            b.add_sink(ObjectsSink(move |_: &Stage, change: &ObjectsChanged<'_>| {
                 resynced.borrow_mut().extend(change.resynced.iter().cloned());
-            })?
+            }))?
         };
         for diff in diffs.borrow().iter() {
             b.apply_diff(diff, ApplyMode::ExactLayer(&root_b))?;
         }
         let resynced = resynced.borrow();
-        assert!(resynced.contains(&sdf::path("/Prim/child")?));
+        assert!(resynced.contains(&sdf::path("/Prim")?), "{resynced:?}");
         assert!(
             !resynced.iter().any(|p| p.has_variant_selection()),
             "the authored variant path must not leak into stage namespace"
@@ -1953,6 +1974,7 @@ pub(crate) mod tests {
         // A prim spec at the absolute root is not authorable: the replay
         // rejects the root path when materializing the prim chain.
         let diff = Diff {
+            layer: sdf::LayerKey::default(),
             edits: vec![Edit::Create {
                 path: sdf::Path::abs_root(),
                 spec_type: sdf::SpecType::Prim,

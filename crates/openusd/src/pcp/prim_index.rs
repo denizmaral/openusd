@@ -9,19 +9,20 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Deref;
 use std::{iter, mem};
 
-use super::asset_resolve::AssetMode;
 use super::compose_site::{compose_arc_list_in, compose_token_children};
 use crate::sdf::schema::{ChildrenKey, FieldKey};
 use crate::sdf::{self, LayerOffset, Path};
+use crate::tf;
 use crate::vt::Value;
 
 use super::diagnostics::Diagnostics;
+use super::index_store::Owner;
 use super::index_store::PrimRevision;
 use super::layer_stack::LayerStackId;
 use super::mapping::MapFunction;
 use super::prim_graph::{ArcType, Node, NodeFlags, NodeId, PrimIndexGraph, RelocateKind, SpecSite, extend_reversed};
 use super::prim_indexer::{BuildResult, ExprVarDeps};
-use super::{LayerGraph, LayerId, LayerView, QueryError, VariantFallbackMap};
+use super::{GraphState, LayerGraph, LayerId, LayerRead, QueryError, VariantFallbackMap};
 
 /// How much of the composition graph a value-resolution walk visits
 /// ([`PrimIndex::live_sites`]) — C++ `Usd_Resolver`'s `skipEmptyNodes`.
@@ -31,10 +32,10 @@ pub(crate) enum SiteScope {
     /// answer from lives at one of these, so this is what a walk that reads
     /// nothing but authored opinions visits.
     SpecStack,
-    /// Every layer of every contributing node. A value-clip set is introduced by
-    /// `clips` metadata on an *ancestor* prim, so it can apply at a node whose
-    /// layers author no spec for this prim at all — a walk that consults clips
-    /// has to reach those sites too.
+    /// Every layer of every contributing node. A value-clip set is introduced
+    /// by `clips` metadata on an *ancestor* prim, so it can apply at a node
+    /// whose layers author no spec for this prim at all — a walk that consults
+    /// clips has to reach those sites too.
     EveryLayer,
 }
 
@@ -50,11 +51,12 @@ pub struct PrimIndex {
     graph: PrimIndexGraph,
     /// Strength-ordered prim spec stack: one [`SpecSite`] per `(node, layer)`
     /// that authors a spec at its node's path, strongest first, so value
-    /// resolution and the `prim_stack` / `property_stack` introspection read this
-    /// precomputed list. Built by [`finalize_spec_stack`](Self::finalize_spec_stack)
-    /// and kept current by the spec-tier change refresh, which splices in the runs
-    /// of the nodes a changed site touched ([`respec_nodes`](Self::respec_nodes))
-    /// rather than rebuilding the whole thing; read through the filtered
+    /// resolution and the `prim_stack` / `property_stack` introspection read
+    /// this precomputed list. Built by
+    /// [`finalize_spec_stack`](Self::finalize_spec_stack) and kept current by
+    /// the spec-tier change refresh, which splices in the runs of the nodes a
+    /// changed site touched ([`respec_nodes`](Self::respec_nodes)) rather than
+    /// rebuilding the whole thing; read through the filtered
     /// [`live_spec_sites`](Self::live_spec_sites) view. It is a resolution-time
     /// artifact, kept off [`PrimIndexGraph`], which a child's build seeds from.
     spec_stack: Vec<SpecSite>,
@@ -62,9 +64,12 @@ pub struct PrimIndex {
     /// path. Computed alongside [`spec_stack`](Self::spec_stack), whose walk
     /// visits exactly the sites a clip opinion can live at.
     authors_clips: bool,
-    /// Whether a node of the build authors a payload, included or not
+    /// Whether the prim introduces a payload, included or not
     /// ([`has_payloads`](Self::has_payloads)).
     has_payloads: bool,
+    /// Whether the build met a payload the prim's load rule decides
+    /// ([`reads_load_rule`](Self::reads_load_rule)).
+    reads_load_rule: bool,
     /// The sites of the culled nodes [`cull`](Self::cull) erased from the
     /// graph (C++ `PcpCulledDependency`). A spec authored at one of them can
     /// bring the node back, so change processing still reaches this prim
@@ -114,6 +119,28 @@ impl CulledDependency {
     }
 }
 
+/// The composed prim indices a build of one stage prim reads: the one
+/// cached at the prim, which it returns as it is, and its parent's, which
+/// seeds its graph ([`PrimIndex::build_with_cache`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Seeds<'a> {
+    /// The index cached at the prim.
+    pub(crate) own: Option<&'a PrimIndex>,
+    /// The index cached at its parent.
+    pub(crate) parent: Option<&'a PrimIndex>,
+}
+
+impl<'a> Seeds<'a> {
+    /// The indices `entries` caches at `path` and at its parent.
+    pub(crate) fn of(entries: &'a sdf::PathTable<PrimEntry>, path: &Path) -> Self {
+        let index = |path: &Path| entries.get(path).map(|entry| &entry.index);
+        Self {
+            own: index(path),
+            parent: path.parent().and_then(|parent| index(&parent)),
+        }
+    }
+}
+
 /// The cache's per-prim composition record: the composed [`PrimIndex`], the
 /// [`CompositionContext`] its children inherit, and the recoverable diagnostics
 /// its composition produced.
@@ -128,9 +155,9 @@ pub(crate) struct PrimEntry {
     pub index: PrimIndex,
     /// The context propagated from this prim to its children.
     pub context: CompositionContext,
-    /// Recoverable composition errors recorded while building [`index`](Self::index),
-    /// replaced wholesale on each rebuild so they always reflect the current
-    /// composition.
+    /// Recoverable composition errors recorded while building
+    /// [`index`](Self::index), replaced wholesale on each rebuild so they
+    /// always reflect the current composition.
     pub errors: Diagnostics,
     /// Diagnostics derived from this prim's composed *property set* rather than
     /// from its graph — the inconsistent-property-type conflicts.
@@ -141,20 +168,30 @@ pub(crate) struct PrimEntry {
     /// standing, and these are replaced wholesale at that point; a rebuild
     /// replaces both.
     pub property_errors: Diagnostics,
-    /// Lazily-memoized resolved property targets — cached composed query output,
-    /// not authored data — keyed by property kind and suffix. Filled on the first
-    /// [`relationship_targets`] / [`connection_paths`] query for a property whose
-    /// prim composes in place and whose resolution is a pure function of this
-    /// prim's own opinions, and dropped with the entry; a `targetPaths` /
-    /// `connectionPaths` edit clears the affected keys through the value tier
-    /// ([`ScopedInvalidation`](super::index_store::ScopedInvalidation), which carries
-    /// them alongside the restale). Instance proxies, the
-    /// deleted-paths walk, and a resolution that consults cross-prim instance
-    /// state resolve live and are never cached.
+    /// Lazily-memoized resolved property targets — cached composed query
+    /// output, not authored data — keyed by property kind and suffix. Filled on
+    /// the first [`relationship_targets`] / [`connection_paths`] query for a
+    /// property whose prim composes in place and whose resolution is a pure
+    /// function of this prim's own opinions, and dropped with the entry; a
+    /// `targetPaths` / `connectionPaths` edit clears the affected keys through
+    /// the value tier
+    /// ([`ScopedInvalidation`](super::index_store::ScopedInvalidation), which
+    /// carries them alongside the restale). Instance proxies, the deleted-paths
+    /// walk, and a resolution that consults cross-prim instance state resolve
+    /// live and are never cached.
     ///
     /// [`relationship_targets`]: super::index_cache::IndexCache::relationship_targets
     /// [`connection_paths`]: super::index_cache::IndexCache::connection_paths
     pub resolved_targets: HashMap<TargetMemoKey, TargetMemo>,
+    /// The child names [`index`](Self::index) composes, before the
+    /// population mask filters them, for an index that is not instanceable
+    /// ([`IndexCache::prim_children`]), memoized on the first query and
+    /// dropped with the entry. A change to a `primChildren` list the prim
+    /// reads, or a spec refresh, drops them ([`ScopedInvalidation::children`]).
+    ///
+    /// [`IndexCache::prim_children`]: super::index_cache::IndexCache::prim_children
+    /// [`ScopedInvalidation::children`]: super::index_store::ScopedInvalidation::children
+    pub(super) children: Option<Box<[tf::Token]>>,
     /// [`PrimIndex::is_instanceable`] for [`index`](Self::index), memoized
     /// with the [`revision`](Self::revision) it was answered at, as C++
     /// computes `PcpPrimIndex::IsInstanceable` once per index. It is read only
@@ -183,8 +220,8 @@ pub(crate) enum PropertyTargetKind {
     Connection,
 }
 
-/// Key into a prim's [`resolved_targets`](PrimEntry::resolved_targets) memo: the
-/// property kind plus its suffix within the prim (e.g. `.binding`), so a
+/// Key into a prim's [`resolved_targets`](PrimEntry::resolved_targets) memo:
+/// the property kind plus its suffix within the prim (e.g. `.binding`), so a
 /// relationship and a same-named connection never share an entry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct TargetMemoKey {
@@ -207,8 +244,8 @@ pub(crate) struct TargetMemo {
 pub(crate) struct SpecRefresh {
     /// A contributing (non-culled) node at the site was refreshed in place.
     pub contributing: bool,
-    /// The index must be rebuilt rather than refreshed in place: a culled node at
-    /// the site gained a spec (un-cull and graft the target's subtree), or a
+    /// The index must be rebuilt rather than refreshed in place: a culled node
+    /// at the site gained a spec (un-cull and graft the target's subtree), or a
     /// contributing arc target lost its last spec (cull it like an always-empty
     /// target).
     pub needs_rebuild: bool,
@@ -223,17 +260,17 @@ pub(crate) struct SpecRefresh {
 /// contributes (empty for a node that lost its last spec).
 ///
 /// Keyed by node and free of repeats, so both readers find a node by binary
-/// search: [`PrimIndex::refresh_has_specs_at`] to record a scan, skipping one an
-/// earlier site in the round already made, and [`PrimIndex::respec_nodes`] to
-/// claim a node's run as the strength-order walk reaches it.
+/// search: [`PrimIndex::refresh_has_specs_at`] to record a scan, skipping one
+/// an earlier site in the round already made, and [`PrimIndex::respec_nodes`]
+/// to claim a node's run as the strength-order walk reaches it.
 #[derive(Debug, Default)]
 pub(crate) struct NodeRuns(Vec<(NodeId, Vec<SpecSite>)>);
 
 impl NodeRuns {
     /// Records the run `node` contributes, in node order, and borrows it back.
-    /// `run` is called only when the round has not scanned `node` yet; a node it
-    /// already holds answers `None`, since that run is the same run either way —
-    /// every edit in the round is committed before any of it is scanned.
+    /// `run` is called only when the round has not scanned `node` yet; a node
+    /// it already holds answers `None`, since that run is the same run either
+    /// way — every edit in the round is committed before any of it is scanned.
     fn record_with(&mut self, node: NodeId, run: impl FnOnce() -> Vec<SpecSite>) -> Option<&[SpecSite]> {
         let at = self.0.binary_search_by_key(&node.idx(), |(id, _)| id.idx()).err()?;
         self.0.insert(at, (node, run()));
@@ -269,24 +306,36 @@ impl NodeRuns {
 pub(crate) struct Demand {
     /// Anchored asset path of the demanded reference/payload target.
     pub asset_path: String,
-    /// The demanding node's layer stack, whose composed expression variables are
-    /// the arc's full inherited context.
+    /// The demanding node's layer stack, whose composed expression variables
+    /// are the arc's full inherited context.
     pub context: LayerStackId,
     /// Whether the build composed without waiting for the target: a target
     /// that failed to resolve before is reported unresolved, and this asks
     /// the barrier to look for it once more. The index such a build produced
     /// is complete as it stands; one from a build that waits is not.
     pub recheck: bool,
+    /// Who the settlement that raised the demand is reported for, and so
+    /// the work loading the target invalidates is recorded for; `None` for
+    /// a demand no settlement unit raised.
+    pub owner: Option<Owner>,
+}
+
+impl Demand {
+    /// Whether the build waited for the target: the index it produced is
+    /// incomplete, and is not cached.
+    pub(crate) fn waits(&self) -> bool {
+        !self.recheck
+    }
 }
 
 impl PrimIndex {
     /// Returns `true` if no layers contribute opinions for this prim.
     ///
     /// A prim with no opinions still owns the synthetic, inert tree root, and
-    /// may own culled nodes kept for structure, so emptiness is the
-    /// absence of any node that contributes to value resolution. A node carrying
-    /// its full site stack but authoring no spec at its path (an ancestral site
-    /// cloned to a child with no local opinion) likewise contributes nothing.
+    /// may own culled nodes kept for structure, so emptiness is the absence of
+    /// any node that contributes to value resolution. A node carrying its full
+    /// site stack but authoring no spec at its path (an ancestral site cloned
+    /// to a child with no local opinion) likewise contributes nothing.
     pub fn is_empty(&self) -> bool {
         !self
             .graph
@@ -298,9 +347,9 @@ impl PrimIndex {
     /// composition arc. Inert placeholders (the synthetic root, class
     /// placeholders, and the inert relocation-source / implied-relocate nodes),
     /// culled arc nodes (empty targets), and spec-less full-stack nodes do not
-    /// count: they add no shared content, so a prim that only references an empty
-    /// target — or only carries an inert relocate placeholder — is not treated as
-    /// composed for instancing.
+    /// count: they add no shared content, so a prim that only references an
+    /// empty target — or only carries an inert relocate placeholder — is not
+    /// treated as composed for instancing.
     pub(crate) fn has_composition_arc(&self) -> bool {
         self.arena()
             .any(|node| node.arc() != ArcType::Root && !node.is_inert() && !node.is_culled() && node.has_specs())
@@ -321,17 +370,17 @@ impl PrimIndex {
     /// among those that contribute opinions, at `path` whose layer stack
     /// holds `layer` (C++ `PcpPrimIndex::GetNodeProvidingSpec`); `graph`
     /// holds the stacks. `None` where no node does.
-    pub(crate) fn node_providing_spec(&self, graph: &LayerGraph, layer: LayerId, path: &Path) -> Option<Node<'_>> {
+    pub(crate) fn node_providing_spec(&self, graph: &GraphState, layer: LayerId, path: &Path) -> Option<Node<'_>> {
         self.nodes()
             .find(|node| node.path() == path && graph.stack_contains(node.layer_stack_id(), layer))
     }
 
     /// Iterates every retained node in strength order, including the culled
-    /// nodes the index keeps. Skips inert nodes — the
-    /// synthetic root and the non-contributing class placeholders implied-class
-    /// propagation adds. Used for composition introspection and change tracking,
-    /// where the full arc structure matters even where it contributes no
-    /// opinions; value resolution uses [`nodes`](Self::nodes) instead.
+    /// nodes the index keeps. Skips inert nodes — the synthetic root and the
+    /// non-contributing class placeholders implied-class propagation adds. Used
+    /// for composition introspection and change tracking, where the full arc
+    /// structure matters even where it contributes no opinions; value
+    /// resolution uses [`nodes`](Self::nodes) instead.
     pub fn all_nodes(&self) -> impl DoubleEndedIterator<Item = Node<'_>> + Clone {
         self.ordered_nodes().filter(|node| !node.is_inert())
     }
@@ -402,9 +451,9 @@ impl PrimIndex {
 
     /// Iterates the nodes whose sites must be tracked as dependencies of this
     /// prim. Like [`all_nodes`](Self::all_nodes) but also surfaces inert
-    /// relocation-source nodes: their source site contributes no opinions yet an
-    /// edit there must recompose the relocated prim, so change tracking needs the
-    /// reverse-map entry.
+    /// relocation-source nodes: their source site contributes no opinions yet
+    /// an edit there must recompose the relocated prim, so change tracking
+    /// needs the reverse-map entry.
     pub(crate) fn dependency_nodes(&self) -> impl Iterator<Item = Node<'_>> {
         self.ordered_nodes().filter(|&node| tracks_dependency(node))
     }
@@ -427,7 +476,7 @@ impl PrimIndex {
         prim_path: &Path,
         layer: LayerId,
         path: &Path,
-        graph: &LayerGraph,
+        graph: &GraphState,
         out: &mut Vec<NodeId>,
     ) {
         out.clear();
@@ -449,8 +498,8 @@ impl PrimIndex {
     /// The composed path a change at `changed` lands on for the node `node` —
     /// this index's answer to C++ `_ProcessDependentNode`'s path translation.
     /// `None` when the node's namespace cannot carry the path at all, which is
-    /// that function's `pathWasTranslated` gate: an unmappable path has no image
-    /// here, so there is nothing to invalidate.
+    /// that function's `pathWasTranslated` gate: an unmappable path has no
+    /// image here, so there is nothing to invalidate.
     ///
     /// A [`Propagated`](RelocateKind::Propagated) relocate holds the identity
     /// map, so the path first steps out into the parent's namespace and keeps
@@ -471,19 +520,19 @@ impl PrimIndex {
 
     /// Layer ids of reference/payload target roots this prim's composition
     /// resolved to but skipped because they were muted. Their arcs grafted no
-    /// node, so these are the dependency on a muted target that toggling the mute
-    /// must fan out to (see
+    /// node, so these are the dependency on a muted target that toggling the
+    /// mute must fan out to (see
     /// [`NonSiteDeps::muted_external`](super::prim_graph::NonSiteDeps)).
     pub(crate) fn muted_external_targets(&self) -> &[LayerId] {
         self.graph.non_site_deps().map_or(&[][..], |d| &d.muted_external)
     }
 
-    /// Canonical identifiers of reference/payload targets this prim's composition
-    /// resolved to but skipped because they were muted before ever loading. Their
-    /// targets never interned, so — unlike
+    /// Canonical identifiers of reference/payload targets this prim's
+    /// composition resolved to but skipped because they were muted before ever
+    /// loading. Their targets never interned, so — unlike
     /// [`muted_external_targets`](Self::muted_external_targets) — there is no
-    /// [`LayerId`] to fan an unmute out by; the change machinery keys the fanout on
-    /// these identifiers instead (see
+    /// [`LayerId`] to fan an unmute out by; the change machinery keys the
+    /// fanout on these identifiers instead (see
     /// [`NonSiteDeps::muted_unloaded`](super::prim_graph::NonSiteDeps)).
     pub(crate) fn muted_unloaded_targets(&self) -> &[String] {
         self.graph.non_site_deps().map_or(&[][..], |d| &d.muted_unloaded)
@@ -502,7 +551,7 @@ impl PrimIndex {
     /// neither inert nor culled, the same structural filter
     /// [`nodes`](Self::nodes) applies — each paired with its resolved node. The
     /// single home for that filter, shared by every spec-stack consumer.
-    pub(crate) fn live_spec_sites(&self) -> impl Iterator<Item = (&SpecSite, Node<'_>)> {
+    pub(crate) fn live_spec_sites(&self) -> impl DoubleEndedIterator<Item = (&SpecSite, Node<'_>)> {
         self.spec_stack.iter().filter_map(|site| {
             let node = self.node(site.node);
             (!node.is_inert() && !node.is_culled()).then_some((site, node))
@@ -559,8 +608,8 @@ impl PrimIndex {
         specs.into_iter().flatten().chain(every.into_iter().flatten())
     }
 
-    /// Iterates every node in strength order, unfiltered — the shared projection
-    /// the filtered public node iterators build on.
+    /// Iterates every node in strength order, unfiltered — the shared
+    /// projection the filtered public node iterators build on.
     fn ordered_nodes(&self) -> impl DoubleEndedIterator<Item = Node<'_>> + Clone {
         self.graph.strength_order().iter().map(|&id| self.graph.node(id))
     }
@@ -601,28 +650,29 @@ impl PrimIndex {
     ///
     /// The spec-tier change rescan (C++ `Pcp_RescanForSpecs`) calls this after
     /// an inert spec add or remove, which flips only whether a site contributes
-    /// an opinion — never the graph structure — so a contributing node's flag is
-    /// refreshed in place without rebuilding or re-finalizing strength order. A
-    /// node matches when its site path is `path` and `layer` is one of its
-    /// contributing layers; its refreshed flag is whether any layer in its stack
-    /// still authors a spec there, read off the run rather than asked separately.
+    /// an opinion — never the graph structure — so a contributing node's flag
+    /// is refreshed in place without rebuilding or re-finalizing strength
+    /// order. A node matches when its site path is `path` and `layer` is one of
+    /// its contributing layers; its refreshed flag is whether any layer in its
+    /// stack still authors a spec there, read off the run rather than asked
+    /// separately.
     ///
-    /// The runs are the point: recomputing the flag scans the node's layer stack
-    /// for the members authoring a spec, which is what the memoized spec stack
-    /// holds for that node, so the matches are kept for
-    /// [`respec_nodes`](Self::respec_nodes). That scan is complete where the flag
-    /// alone stops at the first member answering yes; the splice pays it back,
-    /// except on the branch that ends in `needs_rebuild`, where the index is
-    /// dropped and its runs go with it — a cost that grows with the stack's
-    /// depth. `runs` accumulates across a change round's sites for one index, and
-    /// a node already in it is left alone — its run is final, since every edit in
-    /// the round is committed before classification runs.
+    /// The runs are the point: recomputing the flag scans the node's layer
+    /// stack for the members authoring a spec, which is what the memoized spec
+    /// stack holds for that node, so the matches are kept for
+    /// [`respec_nodes`](Self::respec_nodes). That scan is complete where the
+    /// flag alone stops at the first member answering yes; the splice pays it
+    /// back, except on the branch that ends in `needs_rebuild`, where the index
+    /// is dropped and its runs go with it — a cost that grows with the stack's
+    /// depth. `runs` accumulates across a change round's sites for one index,
+    /// and a node already in it is left alone — its run is final, since every
+    /// edit in the round is committed before classification runs.
     ///
-    /// Two transitions are the exception, both handled by rebuilding rather than
-    /// flipping in place ([`SpecRefresh::needs_rebuild`]): a *culled* node that
-    /// gains a spec (un-culling it must graft the target's subtree), and a
-    /// contributing arc target that loses its last spec (it must cull to match an
-    /// always-empty target, so a later re-add takes the un-cull path).
+    /// Two transitions are the exception, both handled by rebuilding rather
+    /// than flipping in place ([`SpecRefresh::needs_rebuild`]): a *culled* node
+    /// that gains a spec (un-culling it must graft the target's subtree), and a
+    /// contributing arc target that loses its last spec (it must cull to match
+    /// an always-empty target, so a later re-add takes the un-cull path).
     //
     // Each node's `layer_stack` handle is resolved against the live `graph`,
     // which is sound because this rescan runs only on the spec-tier
@@ -634,7 +684,7 @@ impl PrimIndex {
         &mut self,
         layer: LayerId,
         path: &Path,
-        graph: &LayerView<'_>,
+        graph: LayerRead<'_>,
         runs: &mut NodeRuns,
     ) -> SpecRefresh {
         let mut refresh = SpecRefresh::default();
@@ -648,9 +698,9 @@ impl PrimIndex {
             }
             refresh.contributing |= !node.is_culled();
             // A node an earlier site in this round already refreshed keeps that
-            // answer: every edit is committed before classification runs, so the
-            // first scan saw the finished state. Several edited members of one
-            // stack are the common shape, and each is a site of its own.
+            // answer: every edit is committed before classification runs, so
+            // the first scan saw the finished state. Several edited members of
+            // one stack are the common shape, and each is a site of its own.
             let Some(run) = runs.record_with(id, || {
                 let mut run = Vec::new();
                 push_node_run(graph, node, id, 0, &mut run, None);
@@ -695,36 +745,36 @@ impl PrimIndex {
 
     /// Installs the spec stack and clip flag this index composes, replacing
     /// whatever it held. Run by the index builder, the single composition seam.
-    fn finalize_spec_stack(&mut self, graph: &LayerView<'_>) {
+    fn finalize_spec_stack(&mut self, graph: LayerRead<'_>) {
         let (stack, authors_clips) = self.build_spec_stack(graph);
         self.spec_stack = stack;
         self.authors_clips = authors_clips;
     }
 
-    /// Replaces the spec-stack entries of the nodes a spec-tier refresh touched,
-    /// keeping every other node's entries as they stand.
+    /// Replaces the spec-stack entries of the nodes a spec-tier refresh
+    /// touched, keeping every other node's entries as they stand.
     ///
     /// `runs` is what [`refresh_has_specs_at`](Self::refresh_has_specs_at)
     /// collected for this index across the change round: the run each refreshed
-    /// node now contributes, empty for one that lost its last spec. A single pass
-    /// over the strength order takes each node's contiguous run from whichever
-    /// side owns it — the walk [`build_spec_stack`](Self::build_spec_stack)
-    /// makes, differing only in where each run comes from — so the result lands
-    /// ordered. The old stack is consumed as a prefix per node, since it was
-    /// built by that same walk; `runs` is keyed by arena handle, which the
-    /// strength order permutes, so a refreshed node's run is claimed by lookup
-    /// rather than in sequence. Nothing here reads a layer, there being no
-    /// [`LayerGraph`] to read one from, so the spec tier re-probes only the
-    /// layers a change named.
+    /// node now contributes, empty for one that lost its last spec. A single
+    /// pass over the strength order takes each node's contiguous run from
+    /// whichever side owns it — the walk
+    /// [`build_spec_stack`](Self::build_spec_stack) makes, differing only in
+    /// where each run comes from — so the result lands ordered. The old stack
+    /// is consumed as a prefix per node, since it was built by that same walk;
+    /// `runs` is keyed by arena handle, which the strength order permutes, so a
+    /// refreshed node's run is claimed by lookup rather than in sequence.
+    /// Nothing here reads a layer, there being no [`LayerGraph`] to read one
+    /// from, so the spec tier re-probes only the layers a change named.
     ///
     /// `authors_clips` is carried across untouched. A clip field appearing or
     /// disappearing is a *presence* change, which the classifier calls
     /// significant and answers by dropping the index, so it never reaches this
-    /// path; and a node cannot gain or lose its last spec through a clip-bearing
-    /// layer without that same presence change.
-    /// [`spec_stack_matches_rebuild`](Self::spec_stack_matches_rebuild) holds the
-    /// carried flag against a freshly computed one, so the reasoning is checked
-    /// rather than trusted.
+    /// path; and a node cannot gain or lose its last spec through a
+    /// clip-bearing layer without that same presence change.
+    /// [`spec_stack_matches_rebuild`](Self::spec_stack_matches_rebuild) holds
+    /// the carried flag against a freshly computed one, so the reasoning is
+    /// checked rather than trusted.
     pub(crate) fn respec_nodes(&mut self, mut runs: NodeRuns) {
         if runs.is_empty() {
             return;
@@ -751,36 +801,36 @@ impl PrimIndex {
     }
 
     /// The [`spec stack`](SpecSite) and clip flag this index composes from live
-    /// layer data: the strength-ordered list of `(node, layer)` sites that author
-    /// a spec at their node's path, each with the layer's time offset folded to
-    /// root (the C++ `PcpPrimIndex` spec stack). Value resolution
+    /// layer data: the strength-ordered list of `(node, layer)` sites that
+    /// author a spec at their node's path, each with the layer's time offset
+    /// folded to root (the C++ `PcpPrimIndex` spec stack). Value resolution
     /// ([`opinions`](Self::opinions)) and the `prim_stack` / `property_stack`
     /// introspection read the memo as their precomputed candidate sites.
     ///
     /// A site is recorded where the layer authors the prim spec at the node's
-    /// path (`has_spec`). A property spec requires its owning prim spec, so this
-    /// is also the candidate set for property reads; an orphan property spec (one
-    /// whose owning prim spec is absent, reachable only through malformed backend
-    /// data) is not represented.
+    /// path (`has_spec`). A property spec requires its owning prim spec, so
+    /// this is also the candidate set for property reads; an orphan property
+    /// spec (one whose owning prim spec is absent, reachable only through
+    /// malformed backend data) is not represented.
     ///
     /// The walk visits every strength-ordered node, gated on
-    /// [`has_specs`](super::prim_graph::Node::has_specs) — a node with no spec on
-    /// any member contributes nothing — and leaves the stack *unfiltered* by the
-    /// inert / culled flags: those are flipped after the graph is finalized (an
-    /// instance-local inerting, often on a clone), so a pre-filtered stack would
-    /// go stale. Consumers apply the live flag filter through
-    /// [`live_spec_sites`](Self::live_spec_sites). The clip probes run only while
-    /// `authors_clips` is still false: one site answering yes settles the prim,
-    /// and the rest of the walk asks no more.
+    /// [`has_specs`](super::prim_graph::Node::has_specs) — a node with no spec
+    /// on any member contributes nothing — and leaves the stack *unfiltered* by
+    /// the inert / culled flags: those are flipped after the graph is finalized
+    /// (an instance-local inerting, often on a clone), so a pre-filtered stack
+    /// would go stale. Consumers apply the live flag filter through
+    /// [`live_spec_sites`](Self::live_spec_sites). The clip probes run only
+    /// while `authors_clips` is still false: one site answering yes settles the
+    /// prim, and the rest of the walk asks no more.
     ///
     /// The folded offset is stable across the spec-tier refresh and across
     /// [`rebase_root`](Self::rebase_root): the spec tier never edits
-    /// subLayers/offsets (those drop the index), and a rebase re-anchors only the
-    /// path side of each map, leaving `map_to_root().time_offset()` intact.
+    /// subLayers/offsets (those drop the index), and a rebase re-anchors only
+    /// the path side of each map, leaving `map_to_root().time_offset()` intact.
     ///
     /// A node's members are probed from its [`spec_from`](Node::spec_from):
     /// the indexer already found the stronger ones to author no spec.
-    fn build_spec_stack(&self, graph: &LayerView<'_>) -> (Vec<SpecSite>, bool) {
+    fn build_spec_stack(&self, graph: LayerRead<'_>) -> (Vec<SpecSite>, bool) {
         let mut stack = Vec::new();
         let mut authors_clips = false;
         for &id in self.graph.strength_order() {
@@ -816,7 +866,7 @@ impl PrimIndex {
     /// node's entries landed and whether the clip flag survived, not whether a
     /// flag is itself current. The flag transitions are covered by
     /// [`refresh_has_specs_at`](Self::refresh_has_specs_at)'s rebuild rules.
-    pub(super) fn spec_stack_matches_rebuild(&self, graph: &LayerView<'_>) -> bool {
+    pub(super) fn spec_stack_matches_rebuild(&self, graph: LayerRead<'_>) -> bool {
         let (rebuilt, authors_clips) = self.build_spec_stack(graph);
         self.authors_clips == authors_clips
             && self.spec_stack.len() == rebuilt.len()
@@ -837,44 +887,52 @@ impl PrimIndex {
         self.authors_clips
     }
 
-    /// Whether a node of the index authors a payload, included or not: only
-    /// then does the prim's load rule decide what it composes. C++
-    /// `PcpPrimIndex::HasAnyPayloads` counts the payload arcs a node
-    /// composes; an authored field that composes none (`delete payload`)
-    /// counts here too, so such a prim is composed again as if it read the
-    /// rule.
+    /// Whether a node of the index composes a payload arc at its own site,
+    /// included or not (C++ `PcpPrimIndex::HasAnyPayloads`). A payload field
+    /// that composes no arc (`delete payload`) does not count, and neither
+    /// does a payload a namespace ancestor introduces, of the prim or of a
+    /// sub-root arc target.
     pub(crate) fn has_payloads(&self) -> bool {
         self.has_payloads
     }
 
-    /// Classifies each node as instance-local (`true`) or shared (`false`) for an
-    /// enclosing instance at `instance_depth` (spec 11.3.3), indexed by
-    /// [`NodeId`] arena position. The shared nodes are the prototype subtree; the
-    /// instance-local nodes are the opinions authored at the instance's own
-    /// namespace, which an instance's child names, descendants, and instance key
-    /// must drop.
+    /// Whether the prim's load rule decides what the index composes: its
+    /// build met a payload, at one of its own sites
+    /// ([`has_payloads`](Self::has_payloads)) or at an ancestor of a sub-root
+    /// arc target, which composes inside this build under this prim's rule.
+    pub(crate) fn reads_load_rule(&self) -> bool {
+        self.reads_load_rule
+    }
+
+    /// Classifies each node as instance-local (`true`) or shared (`false`) for
+    /// an enclosing instance at `instance_depth` (spec 11.3.3), indexed by
+    /// [`NodeId`] arena position. The shared nodes are the prototype subtree;
+    /// the instance-local nodes are the opinions authored at the instance's own
+    /// namespace, which an instance's child names, descendants, and instance
+    /// key must drop.
     ///
-    /// `prim_depth` is the namespace depth of the prim this index composes, which
-    /// is `instance_depth` for the instance prim's own index and deeper for a
-    /// descendant composed inside the instance. Both are needed because a node
-    /// records how far below its arc's introduction its site sits, not the
-    /// absolute level the arc was introduced at; the level follows from the two.
+    /// `prim_depth` is the namespace depth of the prim this index composes,
+    /// which is `instance_depth` for the instance prim's own index and deeper
+    /// for a descendant composed inside the instance. Both are needed because a
+    /// node records how far below its arc's introduction its site sits, not the
+    /// absolute level the arc was introduced at; the level follows from the
+    /// two.
     ///
     /// This is the C++ `!PcpNodeRef::HasTransitiveDirectDependency` partition.
     /// Instance-local = the local root plus every node whose arc was introduced
     /// strictly above the instance and whose parent is instance-local too: the
     /// ancestral arcs of every kind (references, payloads, inherits,
-    /// specializes, variants) the instance prim is nested under. A node whose arc
-    /// was introduced at the instance's own depth or below is shared, and so is
-    /// its whole subtree, ancestral opinions it pulled in included — as C++ marks
-    /// a node added while indexing the prim as a direct dependency and
-    /// propagates the mark down its subtree, while every node the prim index
-    /// inherits from its parent's starts out as not direct.
+    /// specializes, variants) the instance prim is nested under. A node whose
+    /// arc was introduced at the instance's own depth or below is shared, and
+    /// so is its whole subtree, ancestral opinions it pulled in included — as
+    /// C++ marks a node added while indexing the prim as a direct dependency
+    /// and propagates the mark down its subtree, while every node the prim
+    /// index inherits from its parent's starts out as not direct.
     ///
     /// The parent check is what keeps a direct arc's subtree shared. An implied
     /// class an ancestral arc derived is instance-local like that arc: its path
-    /// is the instance's own namespace under the class, so it names the instance
-    /// and contributes nothing the prototype can share.
+    /// is the instance's own namespace under the class, so it names the
+    /// instance and contributes nothing the prototype can share.
     ///
     /// The arena is append-only with each node's parent preceding it, so one
     /// forward pass propagates locality parent→child.
@@ -887,13 +945,15 @@ impl PrimIndex {
         for (i, node) in self.graph.nodes().enumerate() {
             // The single forward pass only reads an already-computed parent
             // entry; a parent inserted after its child would be read as a stale
-            // `false`, silently leaking an instance-local arc into the prototype.
+            // `false`, silently leaking an instance-local arc into the
+            // prototype.
             debug_assert!(
                 node.parent().is_none_or(|p| p.idx() < i),
                 "instance partition requires every node's parent to precede it in the arena"
             );
             local[i] = match node.arc() {
-                // The local site (and the synthetic root) is always instance-local.
+                // The local site (and the synthetic root) is always
+                // instance-local.
                 ArcType::Root => true,
                 _ => {
                     node.parent().is_some_and(|p| local[p.idx()])
@@ -904,13 +964,13 @@ impl PrimIndex {
         local
     }
 
-    /// Classifies each node as instanceable (`true`) or not for an instance prim
-    /// at `instance_depth` whose index this is (C++
+    /// Classifies each node as instanceable (`true`) or not for an instance
+    /// prim at `instance_depth` whose index this is (C++
     /// `Pcp_ChildNodeIsInstanceable`), indexed by [`NodeId`] arena position. An
     /// instanceable node is shared
     /// ([`instance_local_nodes`](Self::instance_local_nodes)), able to
-    /// contribute opinions, and authors a spec at its site: the nodes that bring
-    /// a prototype its content.
+    /// contribute opinions, and authors a spec at its site: the nodes that
+    /// bring a prototype its content.
     pub(crate) fn instanceable_nodes(&self, instance_depth: u16) -> Vec<bool> {
         self.instanceable_flags(instance_depth).collect()
     }
@@ -941,17 +1001,12 @@ impl PrimIndex {
     /// The metadata is read first: few prims author it, and the node test
     /// partitions the whole graph. A failed read counts only for an index
     /// that has an instanceable node.
-    pub(crate) fn is_instanceable(&self, graph: &LayerView<'_>, depth: u16) -> Result<bool, QueryError> {
-        match self.resolve_field(
-            FieldKey::Instanceable.as_str(),
-            graph,
-            None,
-            AssetMode::Resolve,
-            &mut Diagnostics::default(),
-        ) {
-            Ok(Some(Value::Bool(true))) => Ok(self.has_instanceable_node(depth)),
-            Err(error) if self.has_instanceable_node(depth) => Err(error),
-            Ok(_) | Err(_) => Ok(false),
+    pub(crate) fn is_instanceable(&self, layers: LayerRead<'_>, depth: u16) -> Result<bool, QueryError> {
+        // An `asset`-typed opinion composes to a value other than a boolean.
+        match self.resolve_plain(FieldKey::Instanceable.as_str(), layers) {
+            Some(Ok(Some(Value::Bool(true)))) => Ok(self.has_instanceable_node(depth)),
+            Some(Err(error)) if self.has_instanceable_node(depth) => Err(error),
+            None | Some(Ok(_) | Err(_)) => Ok(false),
         }
     }
 
@@ -976,24 +1031,24 @@ impl PrimIndex {
     }
 
     /// Re-anchors this index's composed (root) namespace from `from` to `to`,
-    /// used when a prototype is materialized from a canonical instance's subtree
-    /// onto its `/__Prototype_N` root (spec 11.3.3): every node's `map_to_root` /
-    /// `map_to_parent` has its composed-namespace target side moved from `from`
-    /// to `to`, so target translation lands in the prototype namespace rather
-    /// than the seeding instance's. Each
+    /// used when a prototype is materialized from a canonical instance's
+    /// subtree onto its `/__Prototype_N` root (spec 11.3.3): every node's
+    /// `map_to_root` / `map_to_parent` has its composed-namespace target side
+    /// moved from `from` to `to`, so target translation lands in the prototype
+    /// namespace rather than the seeding instance's. Each
     /// [`culled_dependencies`](Self::culled_dependencies) entry's map moves
     /// with them.
     ///
     /// `node.path` is deliberately left untouched — it is the site path in the
     /// node's own *layer* namespace, where value resolution reads specs (see
-    /// [`PrimIndex::opinions`]). A contributing node whose spec lives beneath the
-    /// instance's path (e.g. a selected variant at `/A{v=x}`) must keep that path
-    /// so the lookup hits the real spec; rewriting it to `/__Prototype_N{v=x}`
-    /// would query a layer location that does not exist.
+    /// [`PrimIndex::opinions`]). A contributing node whose spec lives beneath
+    /// the instance's path (e.g. a selected variant at `/A{v=x}`) must keep
+    /// that path so the lookup hits the real spec; rewriting it to
+    /// `/__Prototype_N{v=x}` would query a layer location that does not exist.
     ///
-    /// Only map targets change; node paths, arc types, namespace depths, origins,
-    /// and sibling numbers are untouched, so the strength-order projection stays
-    /// valid without re-finalizing.
+    /// Only map targets change; node paths, arc types, namespace depths,
+    /// origins, and sibling numbers are untouched, so the strength-order
+    /// projection stays valid without re-finalizing.
     ///
     /// Returns how many nodes of shared data the rewrite copied
     /// ([`PrimIndexGraph::rebase_maps`]).
@@ -1019,7 +1074,8 @@ impl PrimIndex {
         self.graph.children(id)
     }
 
-    /// Renders the composition tree for debugging (C++ `PcpPrimIndex::DumpToString`).
+    /// Renders the composition tree for debugging (C++
+    /// `PcpPrimIndex::DumpToString`).
     ///
     /// Walks depth-first from the synthetic root, four spaces of indent per
     /// depth, with children in strength order. Each line carries the arc type,
@@ -1079,29 +1135,30 @@ impl PrimIndex {
         out
     }
 
-    /// Like [`build_with_context`](Self::build_with_context) but with access to
-    /// previously-composed prim indices. Cached indices are checked before
-    /// building from scratch, ensuring inherit/specialize targets use the
-    /// fully-composed result (including ancestor-propagated specs).
+    /// Builds the prim index at `path` with access to previously-composed
+    /// prim indices. A cached index at `path` is returned
+    /// as it is, and a build seeds its graph from the cached index of
+    /// `path`'s parent, the one other entry it reads ([`Seeds`]). Arc
+    /// targets are composed by nested builds.
     ///
     /// `load_payloads` is the per-path payload-inclusion decision for `path`
     /// itself (`IndexCache::is_loaded`) — a pure function of `path`
     /// and the stage's `pcp::LoadRules`, not something `ctx` carries, since a
     /// sibling prim can resolve differently.
     ///
-    /// The third tuple element is the [`Demand`]s a reference/payload arc raised
-    /// for a target that is not yet loaded; non-empty means the returned index
-    /// is incomplete and must not be cached, so the caller loads those layers
-    /// and recomposes. The fourth is the per-stack expression-variable names the
-    /// build's `${VAR}` evaluations read
+    /// The third tuple element is the [`Demand`]s a reference/payload arc
+    /// raised for a target that is not yet loaded; non-empty means the returned
+    /// index is incomplete and must not be cached, so the caller loads those
+    /// layers and recomposes. The fourth is the per-stack expression-variable
+    /// names the build's `${VAR}` evaluations read
     /// ([`BuildOutput::expr_var_deps`](super::prim_indexer::BuildOutput::expr_var_deps)),
     /// which the caller registers with the cached prim's dependencies.
     pub(crate) fn build_with_cache(
         path: &Path,
-        stack: &LayerView<'_>,
+        stack: LayerRead<'_>,
         ctx: &CompositionContext,
         fallbacks: &VariantFallbackMap,
-        cached_indices: &sdf::PathTable<PrimEntry>,
+        seeds: Seeds<'_>,
         load_payloads: bool,
     ) -> BuildResult<(Self, Diagnostics, Vec<Demand>, ExprVarDeps, usize)> {
         Self::build_with_cache_in(
@@ -1109,7 +1166,7 @@ impl PrimIndex {
             stack,
             ctx,
             fallbacks,
-            cached_indices,
+            seeds,
             LayerStackId::ROOT,
             load_payloads,
             true,
@@ -1122,9 +1179,8 @@ impl PrimIndex {
     /// `ambient` is the layer stack the prim is composed in: the root layer
     /// stack for a stage prim, or a referenced asset's sublayer stack for an
     /// arc target reached within that reference. When `ambient` is the stage
-    /// root layer stack ([`LayerStackId::ROOT`]) the shared `cached_indices`
-    /// (keyed by stage path) apply; an arc-target sublayer stack is composed
-    /// fresh.
+    /// root layer stack ([`LayerStackId::ROOT`]) the `seeds` of the stage
+    /// prim apply; an arc-target sublayer stack is composed fresh.
     ///
     /// `cull` lets a stage prim drop the subtrees that contribute nothing
     /// ([`cull`](Self::cull)); a query that needs every node a site could
@@ -1132,16 +1188,16 @@ impl PrimIndex {
     #[allow(clippy::too_many_arguments)] // each input is a distinct composition parameter
     pub(crate) fn build_with_cache_in(
         path: &Path,
-        stack: &LayerView<'_>,
+        stack: LayerRead<'_>,
         ctx: &CompositionContext,
         fallbacks: &VariantFallbackMap,
-        cached_indices: &sdf::PathTable<PrimEntry>,
+        seeds: Seeds<'_>,
         ambient: LayerStackId,
         load_payloads: bool,
         cull: bool,
     ) -> BuildResult<(Self, Diagnostics, Vec<Demand>, ExprVarDeps, usize)> {
         if ambient == LayerStackId::ROOT
-            && let Some(cached) = cached_indices.get(path)
+            && let Some(cached) = seeds.own
         {
             // A cache hit reports no variable dependencies: the cached
             // entry's own registration already carries them, and stays
@@ -1150,7 +1206,7 @@ impl PrimIndex {
             // `build_index` debug-asserts it), so the empty map is never
             // re-registered over it.
             return Ok((
-                cached.index.clone(),
+                cached.clone(),
                 Diagnostics::default(),
                 Vec::new(),
                 ExprVarDeps::default(),
@@ -1158,10 +1214,11 @@ impl PrimIndex {
             ));
         }
         // The task-queue indexer is the sole composition path. A genuine cycle
-        // surfaces as `CompositionDiagnostic::ArcCycle`; an unresolvable arc is recorded in the
-        // returned errors and skipped. A `None` graph means an unestablished seed
-        // or the runaway nesting backstop, which composes to an empty prim index.
-        let indexer = super::prim_indexer::Indexer::new(stack, ctx, fallbacks, cached_indices, ambient, load_payloads);
+        // surfaces as `CompositionDiagnostic::ArcCycle`; an unresolvable arc is
+        // recorded in the returned errors and skipped. A `None` graph means an
+        // unestablished seed or the runaway nesting backstop, which composes to
+        // an empty prim index.
+        let indexer = super::prim_indexer::Indexer::new(stack, ctx, fallbacks, seeds, ambient, load_payloads);
         let super::prim_indexer::BuildOutput {
             graph,
             errors,
@@ -1172,6 +1229,7 @@ impl PrimIndex {
             // the dropped arc is already recorded in `errors`.
             hit_cycle: _,
             has_payloads,
+            reads_load_rule,
         } = indexer.build(path)?;
         let mut graph = graph.unwrap_or_default();
         graph.shrink_to_fit();
@@ -1180,6 +1238,7 @@ impl PrimIndex {
             spec_stack: Vec::new(),
             authors_clips: false,
             has_payloads,
+            reads_load_rule,
             culled: Vec::new(),
         };
         // A stage prim drops the subtrees that contribute nothing, as C++
@@ -1192,11 +1251,11 @@ impl PrimIndex {
         }
         // Build the memoized spec stack here, the single seam every freshly
         // composed index passes through, so value resolution and the spec-tier
-        // refresh read it without a separate finalize step. The later permission
-        // / instance-local inerting only flips flags (which consumers filter
-        // live) and `rebase_root` retargets maps without moving node paths, so
-        // the stack stays valid; a materialized prototype clones an index that
-        // already carries it.
+        // refresh read it without a separate finalize step. The later
+        // permission / instance-local inerting only flips flags (which
+        // consumers filter live) and `rebase_root` retargets maps without
+        // moving node paths, so the stack stays valid; a materialized prototype
+        // clones an index that already carries it.
         index.finalize_spec_stack(stack);
         Ok((index, errors, pending_loads, expr_var_deps, nodes_copied))
     }
@@ -1213,13 +1272,13 @@ impl PrimIndex {
 
     /// The variant selections composed onto this prim, as `(set, selection)`
     /// pairs sorted by set name. Collected from every node whose site path is a
-    /// variant selection path (`/Prim{set=sel}`), strongest first, mirroring the
-    /// C++ `testPcpCompositionResults` dump (which walks the node graph and
+    /// variant selection path (`/Prim{set=sel}`), strongest first, mirroring
+    /// the C++ `testPcpCompositionResults` dump (which walks the node graph and
     /// records `node.path.GetVariantSelection()` for each
     /// `IsPrimVariantSelectionPath` node). This is purely structural — whatever
     /// variant branches the build grafted in, regardless of whether the
-    /// selection was authored, a fallback, or a default — so it stays consistent
-    /// with the variant sites shown in the prim stack.
+    /// selection was authored, a fallback, or a default — so it stays
+    /// consistent with the variant sites shown in the prim stack.
     pub(crate) fn variant_selections(&self) -> Vec<(String, String)> {
         let mut selections: HashMap<String, String> = HashMap::new();
         for node in self.all_nodes() {
@@ -1241,7 +1300,7 @@ impl PrimIndex {
     /// where the strongest node declaring it lists it (C++
     /// `UsdVariantSets::GetNames` over `PcpComposeSiteVariantSets`). Every
     /// node is read, inert ones included, as C++ reads its whole node range.
-    pub(crate) fn variant_set_names(&self, graph: &LayerView<'_>) -> Result<Vec<String>, QueryError> {
+    pub(crate) fn variant_set_names(&self, graph: LayerRead<'_>) -> Result<Vec<String>, QueryError> {
         let mut names: Vec<String> = Vec::new();
         for node in self.ordered_nodes() {
             for name in compose_arc_list_in::<String>(&[node], FieldKey::VariantSetNames, graph)? {
@@ -1257,7 +1316,7 @@ impl PrimIndex {
     /// `UsdVariantSet::GetVariantNames`): each node at a prim or
     /// variant-selection site reads `variantChildren` at its own site's set
     /// across its layer stack (C++ `PcpComposeSiteVariantSetOptions`).
-    pub(crate) fn variant_names(&self, graph: &LayerView<'_>, set: &str) -> Result<Vec<String>, QueryError> {
+    pub(crate) fn variant_names(&self, graph: LayerRead<'_>, set: &str) -> Result<Vec<String>, QueryError> {
         let mut names = BTreeSet::new();
         for node in self.ordered_nodes() {
             let path = node.path();
@@ -1296,7 +1355,7 @@ impl PrimIndex {
 
 /// Composition context carried from parent prims to children: what a prim's
 /// place in the namespace decides for it before its own index is built.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct CompositionContext {
     /// Whether this prim or an ancestor authors clip metadata, so value
     /// resolution has to consult value clips here (C++
@@ -1308,20 +1367,22 @@ pub(crate) struct CompositionContext {
     /// outright, along with the wider site walk ([`SiteScope::EveryLayer`])
     /// consulting it needs.
     pub may_have_clips: bool,
-    /// Namespace depth of the nearest enclosing instance prim (spec 11.3.3),
-    /// or `None` when this prim is not inside an instance. Set by the cache once
-    /// an ancestor resolves as an instance and inherited by every deeper prim; a
-    /// nested instance re-arms it to its own (deeper) depth. Opinions authored at
-    /// the instance's own namespace — its local root and the ancestral
-    /// references introduced above it (at a shallower namespace depth) — are
-    /// discarded, so the subtree composes only from the arcs the instance brings
-    /// in (the instanceable arc and below, plus its implied classes).
+    /// Namespace depth of the nearest enclosing instance prim (spec 11.3.3), or
+    /// `None` when this prim is not inside an instance. Set by the cache once
+    /// an ancestor resolves as an instance and inherited by every deeper prim;
+    /// a nested instance re-arms it to its own (deeper) depth. Opinions
+    /// authored at the instance's own namespace — its local root and the
+    /// ancestral references introduced above it (at a shallower namespace
+    /// depth) — are discarded, so the subtree composes only from the arcs the
+    /// instance brings in (the instanceable arc and below, plus its implied
+    /// classes).
     pub instance_depth: Option<u16>,
 }
 
 impl CompositionContext {
     /// `true` when this prim is composed inside an instance (spec 11.3.3), so
-    /// its local opinions are discarded. Equivalent to `instance_depth.is_some()`.
+    /// its local opinions are discarded. Equivalent to
+    /// `instance_depth.is_some()`.
     pub fn within_instance(&self) -> bool {
         self.instance_depth.is_some()
     }
@@ -1369,19 +1430,20 @@ impl Deref for PrimIndexView<'_> {
 /// questions.
 ///
 /// The single definition of a node's run, shared by the from-scratch build and
-/// by the spec-tier refresh, so the two cannot drift on ordering or on the fold.
+/// by the spec-tier refresh, so the two cannot drift on ordering or on the
+/// fold.
 ///
 /// Blind to [`Node::has_specs`](super::prim_graph::Node): the refresh calls it
 /// to *compute* that flag, and a gate here would hand back an empty run for a
-/// node whose flag has yet to be raised — leaving it false forever. Callers that
-/// already know the flag apply the gate themselves, to skip probes a node with
-/// no spec anywhere cannot need.
+/// node whose flag has yet to be raised — leaving it false forever. Callers
+/// that already know the flag apply the gate themselves, to skip probes a node
+/// with no spec anywhere cannot need.
 ///
 /// This is [`stack_has_spec`] unrolled: `out` grows iff that predicate holds,
 /// so the flag the refresh derives from it agrees with the one the indexer
 /// computes by asking directly.
 fn push_node_run(
-    graph: &LayerView<'_>,
+    graph: LayerRead<'_>,
     node: Node<'_>,
     id: NodeId,
     from: usize,
@@ -1430,19 +1492,19 @@ pub(super) fn registers_site(node: Node<'_>, prim_path: &Path) -> bool {
 }
 
 /// Whether any layer in `stack` authors a spec at `path` (C++
-/// `PcpNode::HasSpecs`). The canonical definition of a node's `has_specs`, which
-/// the indexer asks directly while building a node.
+/// `PcpNode::HasSpecs`). The canonical definition of a node's `has_specs`,
+/// which the indexer asks directly while building a node.
 ///
-/// Short-circuits on the first member that answers yes, which is all its callers
-/// want.
-pub(super) fn stack_has_spec(graph: &LayerView<'_>, stack: LayerStackId, path: &Path) -> bool {
+/// Short-circuits on the first member that answers yes, which is all its
+/// callers want.
+pub(super) fn stack_has_spec(graph: LayerRead<'_>, stack: LayerStackId, path: &Path) -> bool {
     first_spec_layer(graph, stack, path).is_some()
 }
 
 /// The position in `stack` of the strongest layer that authors a spec at
 /// `path`, the probe behind [`stack_has_spec`] for a caller that records
 /// where it stopped ([`Node::spec_from`]).
-pub(super) fn first_spec_layer(graph: &LayerView<'_>, stack: LayerStackId, path: &Path) -> Option<u16> {
+pub(super) fn first_spec_layer(graph: LayerRead<'_>, stack: LayerStackId, path: &Path) -> Option<u16> {
     let position = graph
         .layer_stack(stack)
         .iter()
@@ -1497,18 +1559,11 @@ pub(crate) mod tests {
         /// ancestors, since the indexer seeds a child from its cached parent.
         pub(crate) fn build_with_context(
             path: &Path,
-            stack: &LayerView<'_>,
+            stack: LayerRead<'_>,
             ctx: &CompositionContext,
         ) -> BuildResult<Self> {
-            Self::build_with_cache(
-                path,
-                stack,
-                ctx,
-                &VariantFallbackMap::new(),
-                &sdf::PathTable::new(),
-                true,
-            )
-            .map(|(index, _errors, _pending, _deps, _copied)| index)
+            Self::build_with_cache(path, stack, ctx, &VariantFallbackMap::new(), Seeds::default(), true)
+                .map(|(index, _errors, _pending, _deps, _copied)| index)
         }
     }
 
@@ -1530,9 +1585,9 @@ pub(crate) mod tests {
     }
 
     /// Loads a root layer and the full transitive closure of its sublayers,
-    /// references, and payloads into a `Vec<sdf::Layer>` for `PrimIndex::build` —
-    /// the layer set composition would have loaded on demand had it been driven
-    /// through a stage.
+    /// references, and payloads into a `Vec<sdf::Layer>` for `PrimIndex::build`
+    /// — the layer set composition would have loaded on demand had it been
+    /// driven through a stage.
     fn load_layers(path: &str) -> Result<Vec<sdf::Layer>> {
         Ok(sdf::layer_registry::tests::collect_with_arcs(
             &sdf::LayerRegistry::default(),
@@ -1546,17 +1601,17 @@ pub(crate) mod tests {
     }
 
     /// Composes `prim` and every namespace ancestor top-down into a cache,
-    /// applying `fallbacks`, and returns the target prim's fully-composed index.
-    /// The task-queue indexer seeds a child prim from its cached parent, so the
-    /// ancestors are composed first (mirroring the cache's `ensure_index`),
-    /// threading each prim's child context to the next. Shared with the
-    /// `prim_indexer` test suite.
+    /// applying `fallbacks`, and returns the target prim's fully-composed
+    /// index. The task-queue indexer seeds a child prim from its cached parent,
+    /// so the ancestors are composed first (mirroring the cache's
+    /// `ensure_index`), threading each prim's child context to the next. Shared
+    /// with the `prim_indexer` test suite.
     ///
     /// Takes `&mut LayerGraph` to mirror the stage's load barrier: a build that
     /// reaches an external arc whose layer stack is not yet interned records a
-    /// [`Demand`], which this mints through [`LayerGraph::intern_external`] before
-    /// re-running (the test fixtures load every layer up front, so a demand only
-    /// ever needs interning, never loading).
+    /// [`Demand`], which this mints through [`LayerGraph::intern_external`]
+    /// before re-running (the test fixtures load every layer up front, so a
+    /// demand only ever needs interning, never loading).
     pub(crate) fn build_with_fallbacks(stack: &mut LayerGraph, prim: &str, fallbacks: VariantFallbackMap) -> PrimIndex {
         let path = Path::new(prim).unwrap();
 
@@ -1570,9 +1625,15 @@ pub(crate) mod tests {
             let mut last = None;
             let mut pending: Vec<Demand> = Vec::new();
             for ancestor in &chain {
-                let (index, _errors, demands, _deps, _copied) =
-                    PrimIndex::build_with_cache(ancestor, &stack.read_view(), &parent_ctx, &fallbacks, &cache, true)
-                        .expect("index build failed");
+                let (index, _errors, demands, _deps, _copied) = PrimIndex::build_with_cache(
+                    ancestor,
+                    stack.read_view().shared(),
+                    &parent_ctx,
+                    &fallbacks,
+                    Seeds::of(&cache, ancestor),
+                    true,
+                )
+                .expect("index build failed");
                 pending.extend(demands);
                 parent_ctx = index.context_for_children(&parent_ctx);
                 cache.insert(
@@ -1583,6 +1644,7 @@ pub(crate) mod tests {
                         errors: Diagnostics::default(),
                         property_errors: Diagnostics::default(),
                         resolved_targets: HashMap::new(),
+                        children: None,
                         instanceable: None,
                         revision: PrimRevision::placeholder(),
                         built: PrimRevision::placeholder(),
@@ -1590,9 +1652,10 @@ pub(crate) mod tests {
                 );
                 last = Some(index);
             }
-            // Mint the layer stacks the demands resolved against and re-run, the way
-            // the stage's load barrier does. The progress guard terminates if a
-            // demand cannot be satisfied (e.g. an unresolvable target).
+            // Mint the layer stacks the demands resolved against and re-run,
+            // the way the stage's load barrier does. The progress guard
+            // terminates if a demand cannot be satisfied (e.g. an unresolvable
+            // target).
             if !stack.intern_demanded(&pending) {
                 return last.expect("a non-empty namespace chain");
             }
@@ -1619,13 +1682,13 @@ pub(crate) mod tests {
 
     /// The arc and target path of each unresolved-prim-path diagnostic that
     /// composing `prim` in `stack` reports.
-    fn unresolved_targets(stack: &LayerView<'_>, prim: &str) -> Result<Vec<(ArcType, String)>> {
+    fn unresolved_targets(stack: LayerRead<'_>, prim: &str) -> Result<Vec<(ArcType, String)>> {
         let (_, errors, _, _, _) = PrimIndex::build_with_cache(
             &Path::new(prim)?,
             stack,
             &CompositionContext::default(),
             &VariantFallbackMap::new(),
-            &sdf::PathTable::new(),
+            Seeds::default(),
             true,
         )?;
         Ok(errors
@@ -1773,8 +1836,8 @@ def \"B\" { custom double y = 2 }
         let root = parse_usda("#usda 1.0\ndef \"A\" ( inherits = </_class_Missing> ) {\n  custom double x = 1\n}\n");
         let index = build(&mut one_layer_stack(root), "/A");
 
-        // The empty class is retained as a culled node so an editor sees the arc,
-        // but value resolution skips it and the prim is not composed.
+        // The empty class is retained as a culled node so an editor sees the
+        // arc, but value resolution skips it and the prim is not composed.
         assert!(
             index.all_nodes().any(|n| n.arc() == ArcType::Inherit && n.is_culled()),
             "empty inherit target kept as a culled node"
@@ -1910,9 +1973,9 @@ def \"B\" { custom double y = 2 }
         );
         let mut stack = one_layer_stack(root);
         let index = build(&mut stack, "/Model");
-        // The variant arrives grafted through the reference, so its node carries
-        // the Reference arc; what matters is that the selected variant (v=b),
-        // not the fallback (v=a), was composed.
+        // The variant arrives grafted through the reference, so its node
+        // carries the Reference arc; what matters is that the selected variant
+        // (v=b), not the fallback (v=a), was composed.
         assert!(
             index.nodes().any(|n| n.path().as_str().contains("{v=b}")),
             "selected variant from the internal-reference target must be composed"
@@ -1949,8 +2012,9 @@ def \"B\" { custom double y = 2 }
         Ok(())
     }
 
-    /// The indexer records structural parent/child links: a reference node hangs
-    /// under a root node, and every stored parent agrees with its child list.
+    /// The indexer records structural parent/child links: a reference node
+    /// hangs under a root node, and every stored parent agrees with its child
+    /// list.
     #[test]
     fn structural_links_consistent() -> Result<()> {
         let mut stack = load_stack(&fixture_path("ref_external.usda"))?;
@@ -1960,8 +2024,8 @@ def \"B\" { custom double y = 2 }
         assert_eq!(index.node(root).arc(), ArcType::Root);
 
         // The reference is parented under a node, not orphaned. NodeId indexes
-        // the arena (structural order), so enumerate the arena, not the strength
-        // projection.
+        // the arena (structural order), so enumerate the arena, not the
+        // strength projection.
         let reference = index
             .arena()
             .position(|n| n.arc() == ArcType::Reference)
@@ -1984,8 +2048,8 @@ def \"B\" { custom double y = 2 }
     }
 
     /// The subtree graft keeps an inherit target's own composition nested: a
-    /// reference brought in by the inherited class hangs under the grafted class
-    /// node, not flattened onto the inheriting prim.
+    /// reference brought in by the inherited class hangs under the grafted
+    /// class node, not flattened onto the inheriting prim.
     #[test]
     fn graft_preserves_subtree() -> Result<()> {
         let root = parse_usda(
@@ -2005,8 +2069,8 @@ def \"B\" { custom double y = 2 }
         let class = find("/Class").expect("inherited /Class node");
         let base = find("/Base").expect("grafted /Base node from /Class's reference");
 
-        // /Base entered through /Class's own reference, so it must hang under the
-        // grafted /Class node rather than be flattened onto /Model.
+        // /Base entered through /Class's own reference, so it must hang under
+        // the grafted /Class node rather than be flattened onto /Model.
         assert_eq!(
             index.parent(base),
             Some(class),
@@ -2208,8 +2272,7 @@ def \"B\" { custom double y = 2 }
     // --- CompositionDiagnostic reporting ---
 
     fn parse_usda(text: &str) -> Box<dyn sdf::AbstractData> {
-        let data = crate::usda::parser::Parser::new(text).parse().expect("parse usda");
-        Box::new(sdf::Data::from_specs(data))
+        Box::new(sdf::usda::parse(text).expect("parse usda"))
     }
 
     /// The spec runs partition the spec stack: every node gets one, each holds
@@ -2263,10 +2326,10 @@ def "World" (
         let fallbacks = VariantFallbackMap::new().add("v", ["hi"]);
         let (index, ..) = PrimIndex::build_with_cache(
             &Path::new("/World").unwrap(),
-            &stack.read_view(),
+            stack.read_view().shared(),
             &CompositionContext::default(),
             &fallbacks,
-            &sdf::PathTable::new(),
+            Seeds::default(),
             true,
         )
         .expect("index build");
@@ -2314,9 +2377,10 @@ def "World" (
         );
     }
 
-    /// A reference cycle is recorded as a recoverable `CompositionDiagnostic::ArcCycle` and the
-    /// cycle-closing arc is skipped, rather than aborting the whole build (C++
-    /// `_CheckForCycle` drops the arc and continues).
+    /// A reference cycle is recorded as a recoverable
+    /// `CompositionDiagnostic::ArcCycle` and the cycle-closing arc is skipped,
+    /// rather than aborting the whole build (C++ `_CheckForCycle` drops the arc
+    /// and continues).
     #[test]
     fn arc_cycle_recorded() -> Result<()> {
         // A.usd references B.usd which references A.usd — cycle.
@@ -2349,10 +2413,10 @@ def "Root" (
 
         let (_index, errors, _pending, _deps, _copied) = PrimIndex::build_with_cache(
             &Path::new("/Root").unwrap(),
-            &stack.read_view(),
+            stack.read_view().shared(),
             &CompositionContext::default(),
             &VariantFallbackMap::new(),
-            &sdf::PathTable::new(),
+            Seeds::default(),
             true,
         )?;
         assert!(
@@ -2379,7 +2443,7 @@ def "Root" (
             let model = parse_usda("#usda 1.0\ndef Scope \"Present\" {}\n");
             let stack = two_layer_stack(root, model);
             assert_eq!(
-                unresolved_targets(&stack.read_view(), "/Mounted")?,
+                unresolved_targets(stack.read_view().shared(), "/Mounted")?,
                 [(arc, target.to_string())]
             );
         }
@@ -2421,7 +2485,7 @@ def Scope "NestedMissing" (references = </Outer/ToAbsent>) {}
 "#,
         );
         let stack = one_layer_stack(layer);
-        let unresolved = |prim: &str| unresolved_targets(&stack.read_view(), prim);
+        let unresolved = |prim: &str| unresolved_targets(stack.read_view().shared(), prim);
         assert_eq!(
             unresolved("/RootMissing")?,
             [(ArcType::Reference, "/Absent".to_string())]
@@ -2481,10 +2545,10 @@ def "Outer" (
 
         let (_index, errors, _pending, _deps, _copied) = PrimIndex::build_with_cache(
             &Path::new("/Root").unwrap(),
-            &stack.read_view(),
+            stack.read_view().shared(),
             &CompositionContext::default(),
             &VariantFallbackMap::new(),
-            &sdf::PathTable::new(),
+            Seeds::default(),
             true,
         )?;
         assert!(
@@ -2500,11 +2564,11 @@ def "Outer" (
         Ok(())
     }
 
-    /// A cycle realized across stack frames — `/Root` references a sub-root prim
-    /// in another layer that references back into `/Root` — is recorded as
+    /// A cycle realized across stack frames — `/Root` references a sub-root
+    /// prim in another layer that references back into `/Root` — is recorded as
     /// `ArcCycle`, not silently composed away. The sub-root target composes an
-    /// ancestral sub-index in its own frame, so the back-reference is only caught
-    /// by the cross-frame walk in `arc_target_in_bounds`.
+    /// ancestral sub-index in its own frame, so the back-reference is only
+    /// caught by the cross-frame walk in `arc_target_in_bounds`.
     #[test]
     fn subroot_arc_cycle_recorded() -> Result<()> {
         let a = parse_usda(
@@ -2536,10 +2600,10 @@ def "Outer"
 
         let (_index, errors, _pending, _deps, _copied) = PrimIndex::build_with_cache(
             &Path::new("/Root").unwrap(),
-            &stack.read_view(),
+            stack.read_view().shared(),
             &CompositionContext::default(),
             &VariantFallbackMap::new(),
-            &sdf::PathTable::new(),
+            Seeds::default(),
             true,
         )?;
         assert!(
@@ -2550,8 +2614,8 @@ def "Outer"
     }
 
     /// An unresolvable referenced layer is recorded as a recoverable
-    /// `UnresolvedLayer` error and the arc is skipped, so the prim still composes
-    /// its own local opinions instead of aborting.
+    /// `UnresolvedLayer` error and the arc is skipped, so the prim still
+    /// composes its own local opinions instead of aborting.
     #[test]
     fn unresolved_layer_recorded() -> Result<()> {
         let layer = parse_usda(
@@ -2569,10 +2633,10 @@ def "Prim" (
         let build = |stack: &LayerGraph| {
             PrimIndex::build_with_cache(
                 &Path::new("/Prim").unwrap(),
-                &stack.read_view(),
+                stack.read_view().shared(),
                 &CompositionContext::default(),
                 &VariantFallbackMap::new(),
-                &sdf::PathTable::new(),
+                Seeds::default(),
                 true,
             )
         };
@@ -2623,10 +2687,10 @@ def "Prim" (
 
         let (index, errors, _pending, _deps, _copied) = PrimIndex::build_with_cache(
             &Path::new("/Prim").unwrap(),
-            &stack.read_view(),
+            stack.read_view().shared(),
             &CompositionContext::default(),
             &VariantFallbackMap::new(),
-            &sdf::PathTable::new(),
+            Seeds::default(),
             true,
         )?;
         assert!(
@@ -2653,8 +2717,8 @@ def "Prim" (
             .collect()
     }
 
-    /// With no fallback and no authored selection, the set stays unselected — no
-    /// variant arc is added (C++ `_EvalNodeFallbackVariant`; no implicit
+    /// With no fallback and no authored selection, the set stays unselected —
+    /// no variant arc is added (C++ `_EvalNodeFallbackVariant`; no implicit
     /// first-variant default).
     #[test]
     fn variant_no_selection_unselected() -> Result<()> {
@@ -2701,8 +2765,9 @@ def "Prim" (
         Ok(())
     }
 
-    /// When the fallback specifies a variant name that doesn't exist in the set,
-    /// it should be skipped and the next fallback (or default) should be used.
+    /// When the fallback specifies a variant name that doesn't exist in the
+    /// set, it should be skipped and the next fallback (or default) should be
+    /// used.
     #[test]
     fn variant_fallback_skips_nonexistent() -> Result<()> {
         let mut stack = load_stack(&fixture_path("variant_fallback.usda"))?;
@@ -2716,8 +2781,8 @@ def "Prim" (
         Ok(())
     }
 
-    /// When every configured fallback names a variant that does not exist in the
-    /// set, the set stays unselected — no variant arc is added.
+    /// When every configured fallback names a variant that does not exist in
+    /// the set, the set stays unselected — no variant arc is added.
     #[test]
     fn variant_fallback_all_invalid_unselected() -> Result<()> {
         let mut stack = load_stack(&fixture_path("variant_fallback.usda"))?;
@@ -2785,7 +2850,8 @@ def "Prim" (
         )
     }
 
-    /// Helper: extracts filename from an identifier (e.g. "/path/to/root.usd" → "root.usd").
+    /// Helper: extracts filename from an identifier (e.g. "/path/to/root.usd" →
+    /// "root.usd").
     fn layer_name(identifier: &str) -> &str {
         std::path::Path::new(identifier)
             .file_name()
@@ -2793,7 +2859,8 @@ def "Prim" (
             .unwrap_or(identifier)
     }
 
-    /// Formats a prim stack as a vec of (`layer_name`, path) pairs for assertion.
+    /// Formats a prim stack as a vec of (`layer_name`, path) pairs for
+    /// assertion.
     fn prim_stack(index: &PrimIndex, stack: &LayerGraph) -> Vec<(String, String)> {
         index
             .nodes()
@@ -2928,10 +2995,10 @@ def "Prim" (
     /// Iterates `node`'s layer-stack members strongest first, each paired with
     /// its effective time offset to the root namespace: the node's arc offset
     /// (`map_to_root`) folded onto the member's sublayer offset. Unlike the
-    /// memoized spec stack — which keeps only spec-authoring members — this lists
-    /// every member, so [`offset_stack`] can assert the offset folding on layers
-    /// that author no spec at the node's path.
-    fn node_layer_offsets(node: Node<'_>, graph: &LayerGraph) -> Vec<(LayerId, LayerOffset)> {
+    /// memoized spec stack — which keeps only spec-authoring members — this
+    /// lists every member, so [`offset_stack`] can assert the offset folding on
+    /// layers that author no spec at the node's path.
+    fn node_layer_offsets(node: Node<'_>, graph: &GraphState) -> Vec<(LayerId, LayerOffset)> {
         let arc_offset = node.map_to_root().time_offset();
         graph
             .layer_stack(node.layer_stack_id())
@@ -3099,12 +3166,12 @@ def "Model"
         let stack = LayerGraph::from_layers(layers, 0, sdf::LayerRegistry::default());
         let index = PrimIndex::build_with_context(
             &Path::new("/Root").unwrap(),
-            &stack.read_view(),
+            stack.read_view().shared(),
             &CompositionContext::default(),
         )?;
 
         let samples = index
-            .resolve_time_samples(&stack.read_view(), Some(".radius"))?
+            .resolve_time_samples(stack.read_view().shared(), Some(".radius"))?
             .expect("retimed samples");
         let times: Vec<f64> = samples.iter().map(|(t, _)| *t).collect();
         assert_eq!(times, vec![12.0, 20.0]);
@@ -3114,7 +3181,8 @@ def "Model"
     /// `rebase_root` re-anchors only the path side of each map, so the spec
     /// stack's node ids and folded time offsets survive a prototype
     /// materialization. Value resolution over a materialized prototype reads
-    /// those offsets, so this locks the invariant the instancing clone relies on.
+    /// those offsets, so this locks the invariant the instancing clone relies
+    /// on.
     #[test]
     fn spec_stack_offsets_survive_rebase() -> Result<()> {
         let root = parse_usda(
@@ -3131,7 +3199,7 @@ def "Root" (
         let stack = LayerGraph::from_layers(layers, 0, sdf::LayerRegistry::default());
         let index = PrimIndex::build_with_context(
             &Path::new("/Root").unwrap(),
-            &stack.read_view(),
+            stack.read_view().shared(),
             &CompositionContext::default(),
         )?;
 
@@ -3305,7 +3373,8 @@ over "P" (
         let mut stack = LayerGraph::from_layers(layers, 0, sdf::LayerRegistry::default());
         let index = build(&mut stack, "/P");
 
-        // Strongest-only resolution would drop the weaker "b"; folding keeps it.
+        // Strongest-only resolution would drop the weaker "b"; folding keeps
+        // it.
         assert_eq!(
             index.clip_sets_order(&stack.read_view())?,
             Some(vec!["a".to_string(), "b".to_string()])
@@ -3353,10 +3422,11 @@ def "P" (
         Ok(())
     }
 
-    /// A stronger `add` repeating a name a weaker layer `prepend`s must keep the
-    /// set in the resolved order. Sequential list-op application (`compose_over`)
-    /// keeps one copy; folding into a single list op via `combined_with` would
-    /// leave the name in two buckets and `flatten` would drop it.
+    /// A stronger `add` repeating a name a weaker layer `prepend`s must keep
+    /// the set in the resolved order. Sequential list-op application
+    /// (`compose_over`) keeps one copy; folding into a single list op via
+    /// `combined_with` would leave the name in two buckets and `flatten` would
+    /// drop it.
     #[test]
     fn clip_sets_order_overlapping_add_prepend() -> Result<()> {
         let root = parse_usda(
@@ -3388,7 +3458,8 @@ over "P" (
 
         assert_eq!(index.clip_sets_order(&stack.read_view())?, Some(vec!["a".to_string()]));
         // The list-op form (behind `ClipsAPI::clip_sets`) stays canonical, so
-        // flattening it agrees with the resolved order rather than dropping "a".
+        // flattening it agrees with the resolved order rather than dropping
+        // "a".
         let list_op = index.clip_sets_list_op(&stack.read_view())?.expect("authored");
         assert_eq!(list_op.flatten(), vec!["a".to_string()]);
         Ok(())

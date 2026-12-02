@@ -43,23 +43,26 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Cursor, Write};
+use std::iter;
 use std::mem;
-use std::path::Path as FsPath;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::sdf::{self, usda};
+use crate::tf::par::*;
 use crate::vt::Value;
-use crate::{ar, sdf, tf, usda};
+use crate::{ar, tf};
 
 use super::commit::{
     CommitRecord, Committed, Footprint, Notification, PendingCommit, Prepared, Subscriber, TxnContext,
 };
 use super::schema::FieldKey;
 use super::{
-    AbstractData, AttributeSpecMut, AttributeSpecRef, ChangeList, CowData, Data, DataError, FormatError, IntoPath,
-    LayerData, Patch, Path, PathParseError, PrimSpecMut, PrimSpecRef, PseudoRootSpecMut, PseudoRootSpecRef,
-    RelationshipSpecMut, RelationshipSpecRef, RelocateList, SpecError, SpecType, ValueTypeError, sink, try_into_path,
+    AbstractData, AttributeSpecMut, AttributeSpecRef, ChangeList, CowData, Data, DataError, FileFormatArgs,
+    FormatError, IntoPath, LayerData, Patch, Path, PathParseError, PrimSpecMut, PrimSpecRef, PseudoRootSpecMut,
+    PseudoRootSpecRef, RelationshipSpecMut, RelationshipSpecRef, RelocateList, SpecError, SpecType, ValueTypeError,
+    sink, try_into_path,
 };
 
 /// A [`sink::Id`] for a [`LayerSink`] installed on a [`Layer`].
@@ -71,30 +74,10 @@ const ANONYMOUS_PREFIX: &str = "anon:";
 
 /// A single loaded layer in the composition.
 pub struct Layer {
-    /// Resolved, canonical identifier for this layer, read through
-    /// [`identifier`](Self::identifier). It never changes once the layer
-    /// exists: a registry indexes the layers it holds by it.
-    identifier: String,
-    /// The layer's resolved physical location when it differs from
-    /// [`identifier`](Self::identifier) — the anchor for the relative asset
-    /// paths it authors (C++ `SdfLayer::GetRealPath`). `None` (the common case)
-    /// means it equals the identifier; a package (`.usdz`) opens under the bare
-    /// package identifier while its real path is the package-relative default
-    /// layer (`pkg.usdz[root.usd]`), so paths authored inside it anchor
-    /// in-package against the real path rather than the identifier, and a layer
-    /// found through a resolver search directory keeps the search path as its
-    /// identifier while its real path is the file that directory holds. Read
-    /// through [`real_path`](Self::real_path), which falls back to the
-    /// identifier.
-    real_path: Option<String>,
-    /// The parsed scene description data, under a copy-on-write [`CowData`]
-    /// staging overlay. Every authoring write stages in the overlay; committing an
-    /// edit derives the composition record and drains the overlay into the backend.
-    /// Private so external callers reach it only through [`data`](Self::data) for
-    /// reads or a [`LayerEdit`] for authoring, keeping the authoring API's
-    /// bookkeeping invariants (`primChildren`, `propertyChildren`, ancestor
-    /// specifiers, …) in force.
-    data: CowData<LayerData>,
+    /// What the layer holds, shared with the store that lends it to
+    /// readers on other threads. It changes through
+    /// [`content_mut`](Self::content_mut) alone.
+    content: Arc<Content>,
     /// The change record for the edit in progress, derived from the overlay at
     /// commit. Refilled in place each commit; a commit with sinks or
     /// subscribers moves it into the transaction's record.
@@ -103,7 +86,11 @@ pub struct Layer {
     sinks: sink::Set<dyn LayerSink>,
     /// The resolver the layer was opened through, which a save reopens the
     /// saved file with. `None` for a layer that was not read from an asset.
-    resolver: Option<Rc<dyn ar::Resolver>>,
+    resolver: Option<Arc<dyn ar::Resolver>>,
+    /// The context the layer was read under (C++ `Sdf_AssetInfo`'s
+    /// `resolverContext`), which a reload resolves and reads it under, or
+    /// `None` for a layer that was not read from an asset.
+    context: Option<ar::ResolverContext>,
     /// The formats of the registry the layer was opened through or is held
     /// in, or `None` for a layer no registry has had, which reads and writes
     /// in the built-in ones.
@@ -118,12 +105,66 @@ pub struct Layer {
     /// saved (C++ `SdfLayer::_assetModificationTime`), which a reload compares
     /// to leave an unchanged file unread.
     modified: AssetTime,
+    /// The other assets the layer was read from
+    /// ([`external_dependencies`](Self::external_dependencies)), each with the
+    /// modification time it had then (C++
+    /// `SdfLayer::_externalAssetModificationTimes`), which a reload compares
+    /// as it compares [`modified`](Self::modified).
+    dependencies: Box<[(ar::ResolvedPath, AssetTime)]>,
     /// What the reload being staged read of the asset, applied when its edit
     /// commits ([`LayerEdit::reload`]).
     reloading: Option<Reloaded>,
     /// Whether the edit being staged reports a change of a package the layer
     /// lies in ([`LayerEdit::package_changed`]).
     package_changed: bool,
+}
+
+/// What a [`Layer`] holds: its identity and its scene description. It is
+/// `Send + Sync`, so a layer's store lends it to composition builds on other
+/// threads while the layer's sinks stay on the thread that owns it.
+pub(crate) struct Content {
+    /// Resolved, canonical identifier for this layer, read through
+    /// [`identifier`](Self::identifier). It never changes once the layer
+    /// exists: a registry indexes the layers it holds by it.
+    identifier: String,
+    /// The layer's resolved physical location when it differs from
+    /// [`identifier`](Self::identifier) — the anchor for the relative asset
+    /// paths it authors (C++ `SdfLayer::GetRealPath`). `None` (the common case)
+    /// means it equals the identifier; a package (`.usdz`) opens under the bare
+    /// package identifier while its real path is the package-relative default
+    /// layer (`pkg.usdz[root.usd]`), so paths authored inside it anchor
+    /// in-package against the real path rather than the identifier, and a layer
+    /// found through a resolver search directory keeps the search path as its
+    /// identifier while its real path is the file that directory holds. Read
+    /// through [`real_path`](Layer::real_path), which falls back to the
+    /// identifier.
+    real_path: Option<String>,
+    /// The parsed scene description data, under a copy-on-write [`CowData`]
+    /// staging overlay. Every authoring write stages in the overlay; committing an
+    /// edit derives the composition record and drains the overlay into the backend.
+    /// Private so external callers reach it only through [`data`](Layer::data) for
+    /// reads or a [`LayerEdit`] for authoring, keeping the authoring API's
+    /// bookkeeping invariants (`primChildren`, `propertyChildren`, ancestor
+    /// specifiers, …) in force.
+    data: CowData<LayerData>,
+}
+
+impl Content {
+    /// The layer's data as a read-only [`AbstractData`], staged edits
+    /// included.
+    pub(crate) fn data(&self) -> &dyn AbstractData {
+        &self.data
+    }
+
+    /// The layer's resolved, canonical identifier.
+    pub(crate) fn identifier(&self) -> &str {
+        &self.identifier
+    }
+
+    /// The layer's `defaultPrim` metadata, `None` when unauthored.
+    pub(crate) fn default_prim(&self) -> Option<tf::Token> {
+        PseudoRootSpecRef::get(self.data())?.default_prim()
+    }
 }
 
 /// A reload of a layer from its asset ([`Layer::read_due`]): the edits
@@ -143,21 +184,26 @@ pub(crate) enum Due {
     /// with its modification time.
     Read {
         /// The resolver the layer was opened through, which reads the asset.
-        resolver: Rc<dyn ar::Resolver>,
+        resolver: Arc<dyn ar::Resolver>,
         /// Where the layer's identifier resolves.
         resolved: ar::ResolvedPath,
         /// The asset's modification time.
         modified: AssetTime,
+        /// The layer's external dependencies, each with its modification
+        /// time, taken before the read.
+        dependencies: Box<[(ar::ResolvedPath, AssetTime)]>,
     },
 }
 
 /// What a reload read of a layer's asset besides its content.
-#[derive(Clone, Copy)]
 struct Reloaded {
     /// The format the content was read in.
     format: Option<&'static dyn super::FileFormat>,
     /// The asset's modification time.
     modified: AssetTime,
+    /// The other assets the content was read from, with their modification
+    /// times.
+    dependencies: Box<[(ar::ResolvedPath, AssetTime)]>,
 }
 
 /// When a layer's asset was modified, as the layer last read or saved it.
@@ -216,8 +262,8 @@ impl Layer {
         // Canonicalized first, as every other load path does: the layer is
         // addressed by the identifier it keeps, so a caller's spelling of one
         // file must not become a second identity for it.
-        let identifier = sdf::absolute_path_at(&registry, None, identifier.as_ref());
-        let layer = registry.open_layer(&identifier)?;
+        let identifier = sdf::absolute_path_at(registry.view(ar::ResolverContext::empty()), None, identifier.as_ref());
+        let layer = registry.open_layer(&identifier, ar::ResolverContext::empty())?;
         layer.ok_or(crate::Error::UnresolvedAsset(identifier))
     }
 
@@ -273,12 +319,14 @@ impl Layer {
     /// package-relative root layer, so the paths it authors anchor
     /// in-package. Only a real path that differs from the identifier is
     /// stored. The layer keeps `resolver`, the one it was read through, for
-    /// [`save`](Self::save) to reopen its file with, and `formats`, the ones
-    /// it was read among, to reload and write in.
+    /// [`save`](Self::save) to reopen its file with, `formats`, the ones it
+    /// was read among, to reload and write in, and `context`, the one it was
+    /// read under, to reload under.
     pub(crate) fn new_resolved(
         prepared: sdf::PreparedLayer,
-        resolver: Rc<dyn ar::Resolver>,
+        resolver: Arc<dyn ar::Resolver>,
         formats: sdf::layer_registry::FormatSet,
+        context: ar::ResolverContext,
     ) -> Self {
         let sdf::PreparedLayer {
             identifier,
@@ -286,14 +334,17 @@ impl Layer {
             data,
             format,
             modified,
+            dependencies,
         } = prepared;
         let real_path = resolved.to_string();
         let real_path = (real_path != identifier).then_some(real_path);
         let mut layer = Self::build(identifier, real_path, data);
         layer.resolver = Some(resolver);
+        layer.context = Some(context);
         layer.formats = Some(formats);
         layer.format = format;
         layer.modified = modified;
+        layer.dependencies = dependencies;
         layer
     }
 
@@ -301,9 +352,9 @@ impl Layer {
     /// `formats`. Returns the resolver and formats it had.
     pub(crate) fn set_registry(
         &mut self,
-        resolver: Option<Rc<dyn ar::Resolver>>,
+        resolver: Option<Arc<dyn ar::Resolver>>,
         formats: Option<sdf::layer_registry::FormatSet>,
-    ) -> (Option<Rc<dyn ar::Resolver>>, Option<sdf::layer_registry::FormatSet>) {
+    ) -> (Option<Arc<dyn ar::Resolver>>, Option<sdf::layer_registry::FormatSet>) {
         (
             mem::replace(&mut self.resolver, resolver),
             mem::replace(&mut self.formats, formats),
@@ -312,7 +363,7 @@ impl Layer {
 
     /// The formats the layer reads and writes in: those of its registry, or
     /// the built-in ones.
-    fn formats(&self) -> Rc<[&'static dyn super::FileFormat]> {
+    pub(crate) fn formats(&self) -> Rc<[&'static dyn super::FileFormat]> {
         match &self.formats {
             Some(formats) => formats.list(),
             None => Rc::from(sdf::layer_registry::BUILTIN_FORMATS),
@@ -324,27 +375,34 @@ impl Layer {
     /// `IsSupportedExtension` of the layer's format first), or else the first
     /// of its formats that does.
     fn export_format(&self, filename: &str) -> Result<&'static dyn super::FileFormat, ExportError> {
+        // The resolver reads the extension, so a `file` URI's query is no
+        // part of it.
+        let extension = self.asset_resolver().extension(filename);
         let own = self.format.as_slice();
-        if super::layer_registry::by_extension(own, ar::extension(filename)).is_some() {
-            return super::LayerRegistry::export_format(own, filename);
+        if super::layer_registry::by_extension(own, &extension).is_some() {
+            return super::LayerRegistry::export_format(own, filename, &extension);
         }
-        super::LayerRegistry::export_format(&self.formats(), filename)
+        super::LayerRegistry::export_format(&self.formats(), filename, &extension)
     }
 
     /// Shared constructor backing [`new`](Self::new) and
     /// [`new_resolved`](Self::new_resolved).
     fn build(identifier: String, real_path: Option<String>, data: LayerData) -> Self {
         Self {
-            identifier,
-            real_path,
-            data: CowData::new(data),
+            content: Arc::new(Content {
+                identifier,
+                real_path,
+                data: CowData::new(data),
+            }),
             changes: ChangeList::new(),
             sinks: sink::Set::default(),
             resolver: None,
+            context: None,
             formats: None,
             format: None,
             unsaved: false,
             modified: AssetTime::Unread,
+            dependencies: Box::default(),
             reloading: None,
             package_changed: false,
         }
@@ -368,7 +426,19 @@ impl Layer {
     /// Borrow the layer's data as a read-only [`AbstractData`]. Reads see the
     /// staged-over-base view, so edits staged but not yet flushed are visible.
     pub fn data(&self) -> &dyn AbstractData {
-        &self.data
+        &self.content.data
+    }
+
+    /// The layer's content, to change. A layer changes only while its store
+    /// lends its content to no reader ([`shared_content`](Self::shared_content)).
+    fn content_mut(&mut self) -> &mut Content {
+        Arc::get_mut(&mut self.content).expect("a layer's content changes while no reader shares it")
+    }
+
+    /// The layer's content, for its store to lend to readers. The store drops
+    /// what it holds before the layer next changes.
+    pub(crate) fn shared_content(&self) -> Arc<Content> {
+        Arc::clone(&self.content)
     }
 
     /// Discard the layer's staged (uncommitted) edits, restoring the backend to
@@ -377,7 +447,7 @@ impl Layer {
     /// [`edit_layers`], which roll back automatically on failure, so a caller
     /// never sequences a rollback by hand.
     fn rollback(&mut self) {
-        self.data.rollback();
+        self.content_mut().data.rollback();
         self.reloading = None;
         self.package_changed = false;
     }
@@ -441,7 +511,7 @@ impl Layer {
     /// the overlay staged for the caller to roll back. Does not touch the
     /// backend.
     fn veto(&mut self, txn: &TxnContext) -> Result<(), sink::Error> {
-        self.changes.update(&self.data);
+        self.changes.update(&self.content.data);
         self.changes.set_reloaded(self.reloading.is_some());
         self.changes.set_package_changed(self.package_changed);
         if !self.changes.is_empty() && !self.sinks.is_empty() {
@@ -465,7 +535,7 @@ impl Layer {
         let change = self.pending_change(txn);
         let commit = PendingCommit { change: &change, txn };
         let prepared = subscribers.iter().filter_map(|s| s.prepare(&commit)).collect();
-        (Footprint::of(self.data.overlay()), prepared)
+        (Footprint::of(self.content.data.overlay(), &self.changes), prepared)
     }
 
     /// Whether a commit to this layer has anyone to hand a record to: one of
@@ -477,9 +547,9 @@ impl Layer {
     /// The staged edit as its observers see it.
     fn pending_change(&self, txn: &TxnContext) -> PendingLayerChange<'_> {
         PendingLayerChange {
-            layer_identifier: &self.identifier,
-            base: &**self.data.base(),
-            overlay: self.data.overlay(),
+            layer_identifier: &self.content.identifier,
+            base: &**self.content.data.base(),
+            overlay: self.content.data.overlay(),
             change_list: &self.changes,
             generation: txn.id.get(),
         }
@@ -487,11 +557,13 @@ impl Layer {
 
     /// Whether the layer holds edits not yet saved: committed since it was
     /// read or last [saved](Self::save), or staged in its overlay and not yet
-    /// committed (C++ `SdfLayer::IsDirty`). An edit that a commit found to
-    /// change nothing does not count; a staged one does, even one that re-sets
-    /// a field to the value the base already holds.
+    /// committed (C++ `SdfLayer::IsDirty`). A committed edit whose every write
+    /// left its field holding the value it held does not count. One that
+    /// changed a field and put it back does, as it does in C++. A staged edit
+    /// counts, even one that re-sets a field to the value the base already
+    /// holds.
     pub fn is_dirty(&self) -> bool {
-        self.unsaved || !self.data.is_empty()
+        self.unsaved || !self.content.data.is_empty()
     }
 
     /// Whether reading the layer's file again would give back what the layer
@@ -507,13 +579,23 @@ impl Layer {
     /// record from prior direct edits would be redundant. The edits stay
     /// unsaved.
     pub(crate) fn discard_changes(&mut self) {
-        self.unsaved |= !self.data.is_empty();
-        self.data.commit();
+        self.unsaved |= !self.content.data.is_empty();
+        self.content_mut().data.commit();
     }
 
     /// The layer's resolved, canonical identifier.
     pub fn identifier(&self) -> &str {
-        &self.identifier
+        &self.content.identifier
+    }
+
+    /// The resolved paths of the assets other than its own that the layer's
+    /// content was read from, such as the documents a `.mtlx` layer includes
+    /// (C++ `SdfLayer::GetExternalAssetDependencies`). Its format lists them
+    /// ([`Read::dependencies`](super::Read::dependencies)), and an unforced
+    /// [`reload`](Self::reload) reads the layer again when one of them
+    /// changed.
+    pub fn external_dependencies(&self) -> impl Iterator<Item = &ar::ResolvedPath> {
+        self.dependencies.iter().map(|(path, _)| path)
     }
 
     /// Where the layer was found, or `None` for an anonymous layer, which was
@@ -529,8 +611,21 @@ impl Layer {
 
     /// The resolver the layer reads and saves through, once a registry or an
     /// open gave it one.
-    pub(crate) fn resolver(&self) -> Option<&Rc<dyn ar::Resolver>> {
+    pub(crate) fn resolver(&self) -> Option<&Arc<dyn ar::Resolver>> {
         self.resolver.as_ref()
+    }
+
+    /// The context the layer was read under, or `None` for a layer that was
+    /// not read from an asset: an anonymous layer, or one built in memory.
+    pub(crate) fn context(&self) -> Option<&ar::ResolverContext> {
+        self.context.as_ref()
+    }
+
+    /// The layer's resolver under the context it was read under, or under
+    /// the empty context for a layer read from no asset.
+    fn resolver_view<'a>(&'a self, resolver: &'a dyn ar::Resolver) -> ar::ResolverView<'a> {
+        let context = self.context.as_ref().unwrap_or(ar::ResolverContext::empty());
+        ar::ResolverView::new(resolver, context)
     }
 
     /// The layer's resolved physical location, the anchor for the relative
@@ -538,7 +633,7 @@ impl Layer {
     /// anonymous layer anchors against; [`resolved_path`](Self::resolved_path)
     /// is the one that says so.
     pub(crate) fn real_path(&self) -> &str {
-        self.real_path.as_deref().unwrap_or(&self.identifier)
+        self.content.real_path.as_deref().unwrap_or(&self.content.identifier)
     }
 
     /// The location that anchors the relative asset paths this layer authors,
@@ -552,20 +647,37 @@ impl Layer {
     /// same asset from any other layer (C++ `SdfLayer::ComputeAbsolutePath`).
     ///
     /// A relative path is anchored to the location the layer was read from,
-    /// through the resolver it was read through, or the default resolver for
-    /// a layer that was not read from an asset. The paths an anonymous layer
-    /// authors are given no anchor. An empty path and an anonymous layer
-    /// identifier are returned as they are.
+    /// through the resolver it was read through under the context it was read
+    /// under, or the default resolver under the empty context for a layer
+    /// that was not read from an asset. The paths an anonymous layer authors
+    /// are given no anchor. An empty path and an anonymous layer identifier
+    /// are returned as they are.
     ///
     /// A search path (relative, and not opening with `.`) authored inside a
     /// package is anchored beside the authoring layer when the package holds
     /// that entry, else beside the package's root layer when it holds that
     /// one, else as the resolver anchors it at the package.
     pub fn absolute_path(&self, asset_path: &str) -> String {
-        let anchor = self.anchor_location();
+        let resolver = self.resolver_view(self.asset_resolver());
+        sdf::absolute_path_at(resolver, self.anchor_location().as_ref(), asset_path)
+    }
+
+    /// The UDIM set `udim` in resolved form, as this layer authors it: each
+    /// tile anchored at the layer ([`absolute_path`](Self::absolute_path)) and
+    /// resolved through the layer's resolver
+    /// ([`ar::UdimPath::resolve`]). `None` where no tile resolves (C++
+    /// `UsdShadeUdimUtils::ResolveUdimPath`).
+    pub fn resolve_udim(&self, udim: &ar::UdimPath) -> Option<String> {
+        let resolver = self.resolver_view(self.asset_resolver());
+        udim.resolve(resolver, Some(&|path: &str| self.absolute_path(path)))
+    }
+
+    /// The resolver the layer's asset paths resolve through: the one it was
+    /// read through, or the shared default for a layer read through none.
+    pub(crate) fn asset_resolver(&self) -> &dyn ar::Resolver {
         match &self.resolver {
-            Some(resolver) => sdf::absolute_path_at(resolver.as_ref(), anchor.as_ref(), asset_path),
-            None => sdf::absolute_path_at(&ar::DefaultResolver::new(), anchor.as_ref(), asset_path),
+            Some(resolver) => resolver.as_ref(),
+            None => sdf::layer_registry::default_resolver(),
         }
     }
 }
@@ -576,28 +688,43 @@ impl Layer {
     /// identifier is unchanged.
     ///
     /// `.usda` writes text, `.usdc` writes the binary crate, `.usd` writes
-    /// binary (the C++ `USD_WRITE_NEW_USD_FILES_AS_BINARY` default), and
-    /// `.usdz` writes an archive wrapping one crate-encoded layer. The reader
-    /// auto-detects the format regardless of extension, so text written to a
-    /// `.usd` path still reads back correctly. A layer a registry holds is
+    /// the crate too ([`UsdFileFormat`](super::UsdFileFormat)) unless
+    /// [`export_with`](Self::export_with) names another encoding, and `.usdz`
+    /// writes an archive wrapping one crate-encoded layer. A `.usd` layer
+    /// reads in the encoding its content is in, so text written to a `.usd`
+    /// path reads back as text. A layer a registry holds is
     /// also written in the formats added to that registry, and the format the
     /// layer was read in is the first asked.
     ///
-    /// The file is written beside the destination and renamed over it once
-    /// complete, keeping the destination's permissions. The destination is
-    /// therefore never a half-written file, and a file a layer reads from is
-    /// never written into. A destination this layer
-    /// itself reads from is written through [`save`](Self::save), which also
-    /// rebinds the layer to what it wrote.
+    /// `filename` is the location written, through the layer's resolver,
+    /// else the default resolver of the filesystem
+    /// ([`open_asset_for_write`](ar::Resolver::open_asset_for_write)), as
+    /// C++ `SdfLayer::Export` writes the file name it is given. A plain path
+    /// goes to the primary resolver, as a dispatcher routes it. The
+    /// destination is replaced only once the whole layer is written: an
+    /// [`ar::DefaultResolver`] writes the file beside it and renames it over
+    /// it, keeping its permissions, so a file a layer reads from is never
+    /// written into. A destination this layer itself reads from is
+    /// replaced without the layer rebinding to what was written, which
+    /// [`save`](Self::save) does.
     pub fn export(&self, filename: impl AsRef<str>) -> Result<(), ExportError> {
+        self.export_with(filename, &FileFormatArgs::new())
+    }
+
+    /// [`export`](Self::export), with `args` for the format to write under
+    /// (C++ `SdfLayer::Export`'s `args`), such as `format = usda` for a
+    /// `.usd` file written as text.
+    pub fn export_with(&self, filename: impl AsRef<str>, args: &FileFormatArgs) -> Result<(), ExportError> {
         let filename = filename.as_ref();
         let format = self.export_format(filename)?;
-        let mut temp = tf::SafeOutputFile::create(FsPath::new(filename)).map_err(|source| ExportError::Create {
+        let create = |source| ExportError::Create {
             filename: filename.to_owned(),
             source,
-        })?;
-        format.write(self.data(), temp.file())?;
-        temp.persist().map_err(|source| ExportError::Replace {
+        };
+        let location = ar::ResolvedPath::new(filename);
+        let mut asset = self.asset_resolver().open_asset_for_write(&location).map_err(create)?;
+        format.write(self.data(), &mut asset, args)?;
+        asset.commit().map_err(|source| ExportError::Replace {
             filename: filename.to_owned(),
             source,
         })
@@ -610,24 +737,27 @@ impl Layer {
     /// [`ToString::to_string`].
     pub fn export_to_string(&self) -> Result<String, ExportError> {
         let mut buf = Cursor::new(Vec::new());
-        super::FileFormat::write(&usda::UsdaFileFormat, self.data(), &mut buf)?;
+        super::FileFormat::write(&usda::UsdaFileFormat, self.data(), &mut buf, &FileFormatArgs::new())?;
         Ok(String::from_utf8(buf.into_inner()).expect("the usda writer emits UTF-8 text"))
     }
 
-    /// Write this layer to its own [`identifier`](Self::identifier), choosing
-    /// the format from the identifier's extension (C++ `SdfLayer::Save`).
-    ///
-    /// The identifier must be an absolute filesystem path — the canonical form
-    /// the resolver produces for layers loaded from disk.
-    /// Anonymous layers ([`is_anonymous`](Self::is_anonymous)) and layers whose
-    /// identifier is a relative path or a non-filesystem asset identifier (e.g.
-    /// `scheme://…`) have no persistent location here; save them with
+    /// Write this layer to the location it was read from, in the format it
+    /// was read in, else the one its identifier's extension names (C++
+    /// `SdfLayer::Save`, which writes the layer's resolved path). The
+    /// layer's resolver writes it
+    /// ([`open_asset_for_write`](ar::Resolver::open_asset_for_write)); a
+    /// layer with none, built in memory under its identifier, is written
+    /// there through the default resolver of the filesystem. A location that
+    /// is a relative path names no file to save to
+    /// ([`ExportError::NoLocation`]), and an anonymous layer
+    /// ([`is_anonymous`](Self::is_anonymous)) has none: save either with
     /// [`export`](Self::export) and an explicit destination instead.
     ///
     /// A save is three steps, each leaving the layer whole if it fails. The
-    /// layer is serialized in memory and written to a temporary file beside
-    /// its own; a failure there changes nothing. The temporary file is then
-    /// renamed over the layer's own, which replaces it atomically. Last, a
+    /// layer is serialized in memory and written to the asset the resolver
+    /// opens, which an [`ar::DefaultResolver`] writes as a temporary file
+    /// beside the layer's own; a failure there changes nothing. The asset is
+    /// then committed, which replaces the layer's own atomically. Last, a
     /// layer whose data decodes from its bytes on demand (the crate format)
     /// rebinds to the data its format built over the bytes it serialized
     /// ([`FileFormat::write_bytes`](super::FileFormat::write_bytes)),
@@ -635,11 +765,11 @@ impl Layer {
     /// file it held. Data that copied everything out of its bytes stays as
     /// it is.
     ///
-    /// A rename that fails (a destination that is no longer a file, a
-    /// filesystem that refuses it) is [`ExportError::Replace`]: the temporary
-    /// file is removed and the layer still rebinds, which holds its edits in
-    /// memory for a later save to retry. Rebinding is not an edit: no change
-    /// list is derived and no sink fires.
+    /// A commit that fails (a destination that is no longer a file, a
+    /// filesystem that refuses the rename) is [`ExportError::Replace`]: the
+    /// asset is left as it was and the layer still rebinds, which holds its
+    /// edits in memory for a later save to retry. Rebinding is not an edit:
+    /// no change list is derived and no sink fires.
     ///
     /// A layer opened through a resolver that maps files goes back onto a
     /// mapping of the file it saved, and holds no heap copy of it (C++
@@ -659,58 +789,65 @@ impl Layer {
     pub fn save(&mut self) -> Result<(), ExportError> {
         if self.is_anonymous() {
             return Err(ExportError::Anonymous {
-                identifier: self.identifier.clone(),
+                identifier: self.content.identifier.clone(),
             });
         }
-        let path = FsPath::new(&self.identifier);
-        if !path.is_absolute() {
-            return Err(ExportError::NotAFilePath {
-                identifier: self.identifier.clone(),
+        let location = self.real_path();
+        if ar::uri_scheme(location).is_none() && ar::is_relative_path(location) {
+            return Err(ExportError::NoLocation {
+                identifier: self.content.identifier.clone(),
             });
         }
         // The layer is written back in the format it was read in (C++
-        // `SdfLayer::Save` writes through the layer's own `_fileFormat`), so a
-        // text `.usd` stays text. A layer built in memory has none and takes
-        // the one its identifier's extension names.
+        // `SdfLayer::Save` writes through the layer's own `_fileFormat`), so
+        // a text `.usd` stays text. A layer built in memory has none and
+        // takes the one its identifier's extension names.
         //
-        // The destination is the file the identifier names, whatever the layer
-        // was read in: its extension must name a format, and that format must
-        // support in-place editing — unlike `export`, which only writes a copy.
-        // A package is writable as a fresh archive but not editable in
-        // place, even when its format claims in-place editing: its other assets
-        // (textures, sibling layers) are not held by the layer, so saving
-        // over it would discard them. That holds for a layer opened from the
-        // package too, which reads in its root layer's format while its
-        // identifier names the archive, and when that format claims the
-        // archive's extension as well.
-        let destination = self.export_format(&self.identifier)?;
-        let reader = super::layer_registry::by_extension(&self.formats(), ar::extension(&self.identifier));
-        let package = destination.is_package() || reader.is_some_and(|format| format.is_package());
-        if !destination.caps().can_edit() || package {
-            return Err(ExportError::NotEditable {
-                identifier: self.identifier.clone(),
-                format: destination.format_id(),
+        // That format must support in-place editing, unlike `export`, which
+        // only writes a copy. A package is writable as a fresh archive but
+        // not editable in place, even when its format claims in-place
+        // editing: its other assets (textures, sibling layers) are not held
+        // by the layer, so saving over it would discard them. That holds for
+        // a layer read from a package too: its real path lies inside one, or
+        // its resolver reads its identifier as one.
+        let format = match self.format {
+            Some(format) => format,
+            None => self.export_format(&self.content.identifier)?,
+        };
+        let opened_from_package = ar::is_package_relative_path(location)
+            || self
+                .resolver
+                .as_ref()
+                .is_some_and(|resolver| resolver.package(&self.content.identifier).is_some());
+        if !format.caps().can_write() {
+            return Err(ExportError::NotWritable {
+                format: format.format_id(),
             });
         }
-        let format = self.format.unwrap_or(destination);
-        // TODO(layer-registry): save writes to `identifier` as a literal
-        // filesystem path. A layer loaded through a custom resolver may carry a
-        // logical identifier (e.g. `scheme://…`); save should resolve it through
-        // the owning resolver and write via a resolver write API. The
-        // absolute-path guard above refuses such identifiers for now. With
-        // the write and the reopen going through the one resolver, as C++
-        // `OpenAssetForWrite` then `OpenAsset` do, the reopen below would
-        // know the asset it opens is the one it wrote, and its byte
-        // comparison would have nothing left to prove.
-        let written = format.write_bytes(self.data())?;
+        if !format.caps().can_edit() || format.is_package() || opened_from_package {
+            return Err(ExportError::NotEditable {
+                identifier: self.content.identifier.clone(),
+                format: format.format_id(),
+            });
+        }
+        // TODO: C++ `SdfLayer::Save` hands its format the file format
+        // arguments the layer was opened or created with
+        // (`GetFileFormatArguments`), for a format that reads them on save.
+        // A `.usd` layer keeps the encoding it was read in whatever they say.
+        // Layers do not hold arguments yet; doing so makes them part of a
+        // layer's identity and its registry key.
+        let written = format.write_bytes(self.data(), &FileFormatArgs::new())?;
         let create = |source| ExportError::Create {
-            filename: self.identifier.clone(),
+            filename: self.content.identifier.clone(),
             source,
         };
-        let mut temp = tf::SafeOutputFile::create(path).map_err(create)?;
-        temp.file().write_all(&written.bytes).map_err(create)?;
-        let replaced = temp.persist().map_err(|source| ExportError::Replace {
-            filename: self.identifier.clone(),
+        let location = ar::ResolvedPath::new(location);
+        let mut asset = self.asset_resolver().open_asset_for_write(&location).map_err(create)?;
+        asset.write_all(&written.bytes).map_err(create)?;
+        // A resolver need not open the asset it just wrote, so the reopen
+        // below compares what it reads with what was written.
+        let replaced = asset.commit().map_err(|source| ExportError::Replace {
+            filename: self.content.identifier.clone(),
             source,
         });
         if let Some(serialized) = written.data {
@@ -718,14 +855,14 @@ impl Layer {
                 Ok(()) => self.reopen_saved(&written.bytes, format),
                 Err(_) => None,
             };
-            self.data = CowData::new(reopened.unwrap_or(serialized));
+            self.content_mut().data = CowData::new(reopened.unwrap_or(serialized));
         }
         self.unsaved &= replaced.is_err();
         if replaced.is_ok()
             && let Some(resolver) = &self.resolver
         {
             let resolved = ar::ResolvedPath::new(self.real_path());
-            self.modified = asset_time(resolver.as_ref(), &self.identifier, &resolved);
+            self.modified = asset_time(resolver.as_ref(), &self.content.identifier, &resolved);
         }
         replaced
     }
@@ -737,19 +874,20 @@ impl Layer {
     ///
     /// Nothing is read, and the layer is left as it is, when `force` is not
     /// set and the layer has no unsaved edits, its identifier resolves where
-    /// it did, and the asset's modification time is the one it had at the
-    /// last read or save. A layer that was not read from an asset is left as
-    /// it is, and an anonymous layer is emptied unless the format its tag
-    /// names [skips that](super::FileFormat::skip_anonymous_reload). An
+    /// it did, the asset's modification time is the one it had at the last
+    /// read or save, and each of its
+    /// [external dependencies](Self::external_dependencies) has the
+    /// modification time it had at the last read. A layer that was not read
+    /// from an asset is left as it is, and an anonymous layer is emptied
+    /// unless the format its tag names
+    /// [skips that](super::FileFormat::skip_anonymous_reload). An
     /// identifier that no longer resolves, one that resolves elsewhere than
     /// the layer was read from
     /// ([`LayerError::Moved`](super::LayerError::Moved)), or an asset that
     /// cannot be read is an error, and the layer is left as it is.
     pub fn reload(&mut self, force: bool) -> crate::Result<bool> {
         let _scope = ar::CacheScope::begin();
-        if let Some(resolver) = &self.resolver {
-            super::LayerRegistry::forget_packages(resolver.as_ref(), self.real_path());
-        }
+        self.forget_packages();
         let Some(due) = self.reload_due(force)? else {
             return Ok(false);
         };
@@ -761,23 +899,39 @@ impl Layer {
         Ok(true)
     }
 
+    /// Forgets the packages the layer's asset and its
+    /// [external dependencies](Self::external_dependencies) lie in
+    /// ([`LayerRegistry::forget_packages`](super::LayerRegistry::forget_packages)),
+    /// so a reload reads them as they are now.
+    pub(crate) fn forget_packages(&self) {
+        let Some(resolver) = &self.resolver else {
+            return;
+        };
+        let dependencies = self.dependencies.iter().map(|(path, _)| path.as_str());
+        for path in iter::once(self.real_path()).chain(dependencies) {
+            super::LayerRegistry::forget_packages(resolver.as_ref(), path);
+        }
+    }
+
     /// The reload a [`reload`](Self::reload) of the layer is due, or `None`
     /// when the reload leaves the layer as it is. Reads no asset's content:
-    /// it resolves the identifier and asks for the asset's modification time.
+    /// it resolves the identifier and asks for the modification times of the
+    /// asset and its external dependencies.
     pub(crate) fn reload_due(&self, force: bool) -> crate::Result<Option<Due>> {
         if self.is_anonymous() {
             // The format that decides is the one the tag's extension names,
             // as C++ `SdfLayer::CreateAnonymous` takes it, whatever format
             // the content was read in; a tag naming none is the text
             // format's.
-            let format = super::layer_registry::by_extension(&self.formats(), ar::extension(&self.identifier));
+            let format = super::layer_registry::by_extension(&self.formats(), ar::extension(&self.content.identifier));
             if format.is_some_and(|format| format.skip_anonymous_reload()) {
                 return Ok(None);
             }
-            let edits = content_edits(&self.data, &Data::rooted())?;
+            let edits = content_edits(&self.content.data, &Data::rooted())?;
             let reloaded = Reloaded {
                 format: self.format,
                 modified: AssetTime::Unread,
+                dependencies: Box::default(),
             };
             return Ok((!edits.is_empty()).then_some(Due::Ready(Reload { edits, reloaded })));
         }
@@ -797,51 +951,77 @@ impl Layer {
         // format standing for both encodings.
         let formats = self.formats();
         // The asset may have moved since it was read, so the identifier
-        // resolves again.
-        let resolved = super::LayerRegistry::resolve_layer_with(&formats, resolver.as_ref(), &self.identifier)
-            .ok_or_else(|| crate::Error::UnresolvedAsset(self.identifier.clone()))?;
+        // resolves again, under the context it was read under.
+        let resolved = super::LayerRegistry::resolve_layer_with(
+            &formats,
+            self.resolver_view(resolver.as_ref()),
+            &self.content.identifier,
+        )
+        .ok_or_else(|| crate::Error::UnresolvedAsset(self.content.identifier.clone()))?;
         // TODO: C++ reloads a layer from where its identifier resolves now
         // (`DidChangeLayerResolvedPath`). A registry, a stage's graph and a
         // handle index or anchor the layer by the real path it was read at, so
         // a move needs them re-keyed, reported with the reload; until then a
         // moved asset is refused, a package whose first layer was renamed
         // among them.
-        if *resolved != *self.real_path() {
+        if resolved.as_str() != self.real_path() {
             return Err(super::LayerError::Moved {
-                identifier: self.identifier.clone(),
+                identifier: self.content.identifier.clone(),
                 resolved: resolved.to_string(),
             }
             .into());
         }
-        let modified = asset_time(resolver.as_ref(), &self.identifier, &resolved);
-        if !force && !self.is_dirty() && modified.same(self.modified) {
+        let modified = asset_time(resolver.as_ref(), &self.content.identifier, &resolved);
+        // The dependencies' times are taken before the read, as C++
+        // `SdfLayer::Reload` takes them, so a change made while it reads is
+        // seen by the next reload.
+        let dependencies: Box<[_]> = self
+            .dependencies
+            .iter()
+            .map(|(path, _)| (path.clone(), dependency_time(resolver.as_ref(), path)))
+            .collect();
+        let unchanged = modified.same(self.modified)
+            && dependencies
+                .iter()
+                .zip(&self.dependencies)
+                .all(|((_, now), (_, then))| now.same(*then));
+        if !force && !self.is_dirty() && unchanged {
             return Ok(None);
         }
         Ok(Some(Due::Read {
-            resolver: Rc::clone(resolver),
+            resolver: Arc::clone(resolver),
             resolved,
             modified,
+            dependencies,
         }))
     }
 
     /// The reload `due` brings the layer to, reading the asset it names.
     pub(crate) fn read_due(&self, due: Due) -> crate::Result<Reload> {
-        let (resolver, resolved, modified) = match due {
+        let (resolver, resolved, modified, dependencies) = match due {
             Due::Ready(reload) => return Ok(reload),
             Due::Read {
                 resolver,
                 resolved,
                 modified,
-            } => (resolver, resolved, modified),
+                dependencies,
+            } => (resolver, resolved, modified, dependencies),
         };
         let formats = self.formats();
-        let prepared =
-            super::LayerRegistry::read(&formats, resolver.as_ref(), self.identifier.clone(), resolved, modified)?;
+        let prepared = super::LayerRegistry::read(
+            &formats,
+            self.resolver_view(resolver.as_ref()),
+            self.content.identifier.clone(),
+            resolved,
+            modified,
+            &dependencies,
+        )?;
         let reloaded = Reloaded {
             format: prepared.format,
             modified: prepared.modified,
+            dependencies: prepared.dependencies,
         };
-        let edits = content_edits(&self.data, prepared.data.as_ref())?;
+        let edits = content_edits(&self.content.data, prepared.data.as_ref())?;
         Ok(Reload { edits, reloaded })
     }
 
@@ -894,13 +1074,10 @@ pub enum ExportError {
         identifier: String,
     },
 
-    /// [`Layer::save`] on a layer whose identifier is not an absolute
-    /// filesystem path, so it names no writable location.
-    #[error(
-        "cannot save layer {identifier}: identifier is not an absolute file path; \
-         use Layer::export(path) to choose a destination"
-    )]
-    NotAFilePath {
+    /// [`Layer::save`] on a layer whose location is a relative path, which
+    /// names no file until it is anchored somewhere.
+    #[error("cannot save layer {identifier}: its location is a relative path; use Layer::export(path) to choose one")]
+    NoLocation {
         /// The layer's identifier.
         identifier: String,
     },
@@ -1125,7 +1302,7 @@ impl Layer {
     /// `SdfLayer::IsAnonymous`; an anonymous layer has no asset-resolvable
     /// location.
     pub fn is_anonymous(&self) -> bool {
-        Self::is_anonymous_identifier(&self.identifier)
+        Self::is_anonymous_identifier(&self.content.identifier)
     }
 
     /// Whether `identifier` is an anonymous-layer identifier (the `anon:` prefix),
@@ -1288,7 +1465,7 @@ impl Layer {
     /// Whether the pseudo-root spec authors `key`, including an explicit
     /// opinion that carries an "empty"/default value.
     fn has_root_field(&self, key: FieldKey) -> bool {
-        self.data.has_field(&Path::abs_root(), key.as_str())
+        self.content.data.has_field(&Path::abs_root(), key.as_str())
     }
 }
 
@@ -1322,14 +1499,14 @@ impl LayerEdit<'_> {
     /// each parent's children field in step itself
     /// ([`AbstractData::create_spec`]).
     pub fn data_mut(&mut self) -> &mut dyn AbstractData {
-        &mut self.layer.data
+        &mut self.layer.content_mut().data
     }
 
     /// Brings the layer to the content a reload read
     /// ([`Layer::read_due`]), and has the commit take on the asset's state
     /// and report the reload ([`ChangeList::did_reload_content`]).
     pub(crate) fn reload(&mut self, reload: Reload) {
-        let data = &mut self.layer.data;
+        let data = &mut self.layer.content_mut().data;
         for edit in reload.edits {
             match edit {
                 ContentEdit::EraseSpec(path) => data.erase_spec(&path),
@@ -1537,7 +1714,7 @@ impl LayerEdit<'_> {
 impl std::fmt::Debug for Layer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Layer")
-            .field("identifier", &self.identifier)
+            .field("identifier", &self.content.identifier)
             .finish_non_exhaustive()
     }
 }
@@ -1572,6 +1749,36 @@ pub fn default_prim_path(token: &str) -> Option<Path> {
         return None;
     }
     Some(Path::abs_root().make_absolute(&path))
+}
+
+/// The effective time-codes-per-second of a layer for offset retiming (spec
+/// 12.3.2): the authored `timeCodesPerSecond`, else `framesPerSecond`, else the
+/// 24.0 default. When a sublayer or reference/payload target has a different
+/// effective rate than the layer that introduces it, the arc retimes by
+/// `introducing / target`, folded into the composed [`sdf::LayerOffset`]'s
+/// scale.
+pub(crate) fn effective_time_codes_per_second(data: &dyn AbstractData) -> f64 {
+    // Read directly from the layer's `AbstractData`: this must work for any
+    // backend (text, crate, in-memory), whereas the `PseudoRootSpec` accessors
+    // require the concrete in-memory `Data` backing a `Layer` may not have.
+    let root = Path::abs_root();
+    let read = |key: FieldKey| -> Option<f64> {
+        match *data.try_field(&root, key.as_str()).ok()?? {
+            Value::Double(v) => Some(v),
+            Value::Float(v) => Some(v as f64),
+            _ => None,
+        }
+    };
+    let rate = read(FieldKey::TimeCodesPerSecond)
+        .or_else(|| read(FieldKey::FramesPerSecond))
+        .unwrap_or(24.0);
+    // A non-positive or non-finite authored rate is degenerate. Fall back to
+    // the 24.0 default so the retiming ratio stays finite and positive: the
+    // sublayer offset path folds this scale into the composed offset without
+    // re-running `LayerOffset::sanitized` (the scale > 0 guard), so an
+    // `inf`/`NaN`/negative rate here would otherwise corrupt downstream value
+    // resolution.
+    if rate.is_finite() && rate > 0.0 { rate } else { 24.0 }
 }
 
 /// Author across several layers as one atomic transaction `txn`: run `f` to
@@ -1621,11 +1828,12 @@ pub(crate) fn edit_layers<E: From<sink::Error>>(
         // was.
         layer.unsaved |= !layer.changes.entries().is_empty();
         layer.package_changed = false;
-        layer.data.commit();
+        layer.content_mut().data.commit();
         // A reload leaves the layer as its asset holds it, so saved.
         if let Some(reloaded) = layer.reloading.take() {
             layer.format = reloaded.format;
             layer.modified = reloaded.modified;
+            layer.dependencies = reloaded.dependencies;
             layer.unsaved = false;
         }
     }
@@ -1644,7 +1852,7 @@ pub(crate) fn edit_layers<E: From<sink::Error>>(
         // and the layer's next commit grows a fresh one; a record that shares
         // the list (`Rc<ChangeList>`) would keep one buffer per layer.
         let record = Rc::new(CommitRecord {
-            identifier: layer.identifier.clone(),
+            identifier: layer.content.identifier.clone(),
             txn: txn.id,
             changes: mem::take(&mut layer.changes),
             // TODO(perf): every subscribed commit builds and sorts its
@@ -1738,10 +1946,19 @@ impl AssetTime {
     }
 }
 
+/// The modification time of the external dependency at `resolved`
+/// ([`Layer::external_dependencies`]), asked by its resolved path alone, which
+/// C++ `Sdf_ComputeExternalAssetModificationTimestamps` passes for both.
+pub(crate) fn dependency_time(resolver: &dyn ar::Resolver, resolved: &ar::ResolvedPath) -> AssetTime {
+    asset_time(resolver, resolved.as_str(), resolved)
+}
+
 /// The modification time of the asset `identifier` resolved to at `resolved`
-/// ([`ar::modification_timestamp`]).
+/// ([`ar::Resolver::modification_timestamp`]).
 pub(crate) fn asset_time(resolver: &dyn ar::Resolver, identifier: &str, resolved: &ar::ResolvedPath) -> AssetTime {
-    ar::modification_timestamp(resolver, identifier, resolved).map_or(AssetTime::Unknown, AssetTime::At)
+    resolver
+        .modification_timestamp(identifier, resolved)
+        .map_or(AssetTime::Unknown, AssetTime::At)
 }
 
 /// The edits that bring `old`'s content to `new`'s (C++
@@ -1762,34 +1979,50 @@ fn content_edits(old: &dyn AbstractData, new: &dyn AbstractData) -> Result<Vec<C
             edits.push(ContentEdit::EraseSpec(path.clone()));
         }
     }
-    // Parents first, as the paths sort.
-    for path in new.spec_paths() {
-        let Some(ty) = new.spec_type(&path) else {
+    // Parents first, as the paths sort. Comparing a spec reads its fields,
+    // which decodes the values of a lazily read layer. The specs are
+    // compared on the pool, and their edits are kept in path order.
+    let specs: Vec<_> = new
+        .spec_paths()
+        .maybe_into_par_iter()
+        .map(|path| spec_edits(old, new, path))
+        .collect();
+    for spec in specs {
+        edits.extend(spec?);
+    }
+    Ok(edits)
+}
+
+/// The edits of [`content_edits`] that bring the spec at `path` in `old`
+/// to the one `new` holds there. The spec is created when `old` holds none
+/// of its type there.
+fn spec_edits(old: &dyn AbstractData, new: &dyn AbstractData, path: Path) -> Result<Vec<ContentEdit>, DataError> {
+    let mut edits = Vec::new();
+    let Some(ty) = new.spec_type(&path) else {
+        return Ok(edits);
+    };
+    // A spec erased or missing above is created with no fields.
+    let kept = old.spec_type(&path) == Some(ty);
+    if !kept {
+        edits.push(ContentEdit::CreateSpec(path.clone(), ty));
+    }
+    let fields = new.list_fields(&path).unwrap_or_default();
+    if kept {
+        for field in old.list_fields(&path).unwrap_or_default() {
+            if !fields.contains(&field) {
+                edits.push(ContentEdit::EraseField(path.clone(), field));
+            }
+        }
+    }
+    for field in fields {
+        let Some(value) = new.try_field(&path, &field)? else {
             continue;
         };
-        // A spec erased or missing above is created with no fields.
-        let kept = old.spec_type(&path) == Some(ty);
-        if !kept {
-            edits.push(ContentEdit::CreateSpec(path.clone(), ty));
-        }
-        let fields = new.list_fields(&path).unwrap_or_default();
-        if kept {
-            for field in old.list_fields(&path).unwrap_or_default() {
-                if !fields.contains(&field) {
-                    edits.push(ContentEdit::EraseField(path.clone(), field));
-                }
-            }
-        }
-        for field in fields {
-            let Some(value) = new.try_field(&path, &field)? else {
-                continue;
-            };
-            // A value the old content cannot decode differs, so a reload
-            // repairs it.
-            let same = kept && matches!(old.try_field(&path, &field), Ok(Some(old)) if *old == *value);
-            if !same {
-                edits.push(ContentEdit::SetField(path.clone(), field, value.into_owned()));
-            }
+        // A value the old content cannot decode differs, so a reload
+        // repairs it.
+        let same = kept && matches!(old.try_field(&path, &field), Ok(Some(old)) if *old == *value);
+        if !same {
+            edits.push(ContentEdit::SetField(path.clone(), field, value.into_owned()));
         }
     }
     Ok(edits)
@@ -1801,19 +2034,107 @@ pub(crate) mod tests {
     use crate::Result;
     use crate::vt;
 
+    use std::borrow::Cow;
     use std::cell::{Cell, RefCell};
     use std::fs;
     use std::io;
+    use std::path::Path as FsPath;
     use std::path::PathBuf;
     use std::rc::Rc;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
 
-    use crate::sdf;
-    use crate::usda;
-    use crate::usdz;
+    /// A backend whose field `field` fails to decode on every spec.
+    pub(crate) struct Broken {
+        pub(crate) data: Data,
+        pub(crate) field: &'static str,
+    }
+
+    impl Broken {
+        /// Whether `field` at `path` fails to decode.
+        fn fails(&self, path: &Path, field: &str) -> bool {
+            field == self.field && self.data.has_spec(path)
+        }
+    }
+
+    impl AbstractData for Broken {
+        fn has_spec(&self, path: &Path) -> bool {
+            self.data.has_spec(path)
+        }
+
+        fn has_field(&self, path: &Path, field: &str) -> bool {
+            self.fails(path, field) || self.data.has_field(path, field)
+        }
+
+        fn spec_type(&self, path: &Path) -> Option<SpecType> {
+            self.data.spec_type(path)
+        }
+
+        fn try_field(&self, path: &Path, field: &str) -> Result<Option<Cow<'_, vt::Value>>, DataError> {
+            if self.fails(path, field) {
+                return Err(DataError::Decode {
+                    path: path.clone(),
+                    field: field.to_owned(),
+                    source: "undecodable".into(),
+                });
+            }
+            self.data.try_field(path, field)
+        }
+
+        fn list_fields(&self, path: &Path) -> Option<Vec<String>> {
+            let mut fields = self.data.list_fields(path)?;
+            if self.fails(path, self.field) && !fields.iter().any(|field| field == self.field) {
+                fields.push(self.field.to_owned());
+            }
+            Some(fields)
+        }
+
+        fn spec_paths(&self) -> Vec<Path> {
+            self.data.spec_paths()
+        }
+
+        fn create_spec(&mut self, path: Path, ty: SpecType) {
+            self.data.create_spec(path, ty);
+        }
+
+        fn erase_spec(&mut self, path: &Path) {
+            self.data.erase_spec(path);
+        }
+
+        fn set_field(&mut self, path: &Path, field: &str, value: vt::Value) {
+            self.data.set_field(path, field, value);
+        }
+
+        fn erase_field(&mut self, path: &Path, field: &str) {
+            self.data.erase_field(path, field);
+        }
+    }
+
+    use crate::sdf::{self, usda, usdc, usdz};
+
+    /// A UDIM set resolves beside the layer that authors it, the pattern
+    /// put back in its first tile's path.
+    #[test]
+    fn resolve_udim_anchored() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub)?;
+        fs::write(sub.join("tex.1002.exr"), "")?;
+        fs::write(sub.join("layer.usda"), "#usda 1.0\n")?;
+        let layer = Layer::open(sub.join("layer.usda").to_str().expect("utf-8 path"))?;
+        let udim = ar::UdimPath::parse("./tex.<UDIM>.exr").expect("a UDIM path");
+        let resolved = layer.resolve_udim(&udim).expect("tile 1002 resolves");
+        assert!(resolved.ends_with("tex.<UDIM>.exr"), "{resolved}");
+        assert_eq!(
+            FsPath::new(&resolved).parent().map(fs::canonicalize).transpose()?,
+            Some(fs::canonicalize(&sub)?)
+        );
+        let missing = ar::UdimPath::parse("./none.<UDIM>.exr").expect("a UDIM path");
+        assert_eq!(layer.resolve_udim(&missing), None);
+        Ok(())
+    }
 
     /// A layer opened by any spelling of its path keeps the canonical
     /// identifier, so it stays one identity and `save` finds the file it loaded
@@ -1930,26 +2251,41 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A layer whose resolver reports no modification time is read again
-    /// on every reload, as C++ compares an unknown time equal to none.
+    /// A layer whose resolver reports no modification time, as the base
+    /// trait does, is read again on every reload. C++ compares an unknown
+    /// time equal to none.
     #[test]
     fn reload_unknown_time() -> Result<()> {
         struct Timeless(ar::DefaultResolver);
         impl ar::Resolver for Timeless {
-            fn create_identifier(&self, asset_path: &str, anchor: Option<&ar::ResolvedPath>) -> String {
-                self.0.create_identifier(asset_path, anchor)
+            fn create_identifier(
+                &self,
+                asset_path: &str,
+                anchor: Option<&ar::ResolvedPath>,
+                context: &ar::ResolverContext,
+            ) -> String {
+                self.0.create_identifier(asset_path, anchor, context)
             }
-            fn resolve(&self, asset_path: &str) -> Option<ar::ResolvedPath> {
-                self.0.resolve(asset_path)
+            fn resolve(&self, asset_path: &str, context: &ar::ResolverContext) -> Option<ar::ResolvedPath> {
+                self.0.resolve(asset_path, context)
             }
+            fn create_default_context(&self) -> ar::ResolverContext {
+                self.0.create_default_context()
+            }
+
+            fn create_default_context_for_asset(&self, asset_path: &str) -> ar::ResolverContext {
+                self.0.create_default_context_for_asset(asset_path)
+            }
+
             fn resolve_for_new_asset(&self, asset_path: &str) -> Option<ar::ResolvedPath> {
                 self.0.resolve_for_new_asset(asset_path)
             }
             fn open_asset(&self, resolved_path: &ar::ResolvedPath) -> io::Result<Box<dyn ar::Asset>> {
                 self.0.open_asset(resolved_path)
             }
-            fn modification_timestamp(&self, _: &str, _: &ar::ResolvedPath) -> Option<SystemTime> {
-                None
+
+            fn open_asset_for_write(&self, resolved_path: &ar::ResolvedPath) -> io::Result<Box<dyn ar::AssetWrite>> {
+                self.0.open_asset_for_write(resolved_path)
             }
         }
 
@@ -2080,7 +2416,12 @@ pub(crate) mod tests {
     #[test]
     fn absolute_path_anonymous() {
         let anonymous = Layer::new_anonymous("other.usda");
-        let unanchored = ar::Resolver::create_identifier(&ar::DefaultResolver::new(), "./wood.png", None);
+        let unanchored = ar::Resolver::create_identifier(
+            &ar::DefaultResolver::new(),
+            "./wood.png",
+            None,
+            ar::ResolverContext::empty(),
+        );
         assert_eq!(anonymous.absolute_path("./wood.png"), unanchored);
     }
 
@@ -2262,8 +2603,31 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// An export to a `file` URI takes the format its file name's extension
+    /// names, whatever a query says, and one to a path inside a package
+    /// writes nothing.
+    #[test]
+    fn export_by_location() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = crate_fixture(dir.path())?;
+        let layer = Layer::open(path.to_string_lossy())?;
+        let text = dir.path().canonicalize()?.join("scene.usda");
+        let uri = format!("{}?copy=.usdc", ar::file_uri(&text).unwrap());
+        layer.export(&uri)?;
+        assert!(fs::read_to_string(&text)?.starts_with("#usda"), "written as text");
+
+        let packaged = dir.path().join("bundle.usdz[root.usda]");
+        let error = layer
+            .export(packaged.to_string_lossy())
+            .expect_err("a path inside a package");
+        assert!(matches!(error, ExportError::Create { .. }), "{error:?}");
+        assert!(!packaged.exists());
+        Ok(())
+    }
+
     /// An export over an existing file leaves only that file behind, and one
-    /// that cannot create its temporary file leaves nothing.
+    /// that cannot create its temporary file, under a directory that is a
+    /// file, leaves nothing.
     #[test]
     fn export_leaves_no_temp() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2271,8 +2635,8 @@ pub(crate) mod tests {
         let layer = Layer::open(path.to_string_lossy())?;
         layer.export(path.to_string_lossy())?;
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
-        let missing = dir.path().join("missing").join("scene.usdc");
-        let error = layer.export(missing.to_string_lossy()).expect_err("no such directory");
+        let blocked = path.join("scene.usdc");
+        let error = layer.export(blocked.to_string_lossy()).expect_err("a parent is a file");
         assert!(matches!(error, ExportError::Create { .. }), "{error:?}");
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
@@ -2294,9 +2658,17 @@ pub(crate) mod tests {
         // file beside it.
         let resolver = unsafe { ar::DefaultResolver::new().map_files() };
         let registry = crate::sdf::LayerRegistry::new(Box::new(resolver));
-        let identifier = sdf::absolute_path_at(&registry, None, &path.to_string_lossy());
-        let mut editing = registry.open_layer(&identifier)?.expect("the layer resolves");
-        let other = registry.open_layer(&identifier)?.expect("the layer resolves");
+        let identifier = sdf::absolute_path_at(
+            registry.view(ar::ResolverContext::empty()),
+            None,
+            &path.to_string_lossy(),
+        );
+        let mut editing = registry
+            .open_layer(&identifier, ar::ResolverContext::empty())?
+            .expect("the layer resolves");
+        let other = registry
+            .open_layer(&identifier, ar::ResolverContext::empty())?
+            .expect("the layer resolves");
         set_component(&mut editing);
 
         editing.save()?;
@@ -2404,6 +2776,37 @@ pub(crate) mod tests {
             e.set_time_codes_per_second(48.0).unwrap();
         });
         assert_eq!(layer.time_codes_per_second(), 48.0);
+    }
+
+    /// `effective_time_codes_per_second` reads the authored rate but clamps a
+    /// degenerate one (zero / negative / non-finite) back to the 24.0 default,
+    /// so the retiming ratio folded into sublayer offsets stays finite and
+    /// positive (the fold runs without re-`sanitized`-ing the result).
+    #[test]
+    fn effective_tcps_clamps_degenerate() {
+        let tcps = |meta: &str| {
+            let text = format!("#usda 1.0\n(\n{meta}\n)\ndef \"A\" {{}}\n");
+            let layer = Layer::new("l.usda", Box::new(usda::parse(&text).expect("parse usda")));
+            effective_time_codes_per_second(layer.data())
+        };
+
+        assert_eq!(tcps("    timeCodesPerSecond = 48"), 48.0, "authored rate is used");
+        assert_eq!(
+            tcps("    framesPerSecond = 12"),
+            12.0,
+            "framesPerSecond is the fallback"
+        );
+        assert_eq!(tcps(""), 24.0, "unset rate defaults to 24");
+        assert_eq!(
+            tcps("    timeCodesPerSecond = 0"),
+            24.0,
+            "zero rate clamps to the default"
+        );
+        assert_eq!(
+            tcps("    timeCodesPerSecond = -24"),
+            24.0,
+            "negative rate clamps to the default"
+        );
     }
 
     /// `clear_*` removes the opinion so `has_*` reports false and the getter
@@ -2540,7 +2943,7 @@ pub(crate) mod tests {
         });
 
         layer.discard_changes();
-        assert!(layer.data.is_empty(), "nothing staged remains");
+        assert!(layer.content.data.is_empty(), "nothing staged remains");
         assert!(
             layer.prim(Path::new("/World").unwrap()).unwrap().is_some(),
             "the authored content survives"
@@ -2669,6 +3072,32 @@ pub(crate) mod tests {
         assert!(!layer.is_dirty());
     }
 
+    /// A vetoed edit that changes a field and puts it back leaves a clean
+    /// layer clean, and fires no `after_commit`.
+    #[test]
+    fn veto_keeps_clean() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scene.usda");
+        fs::write(&path, "#usda 1.0\ndef \"A\" (\n    doc = \"kept\"\n)\n{\n}\n")?;
+        let mut layer = Layer::open(path.to_string_lossy())?;
+        let rec = Rc::new(Recorder {
+            veto: true,
+            ..Default::default()
+        });
+        layer.add_sink(rec.clone());
+        let a = Path::new("/A")?;
+        let doc = FieldKey::Documentation.as_str();
+        let result = layer.edit(|e| {
+            e.data_mut().erase_field(&a, doc);
+            e.data_mut().set_field(&a, doc, Value::String("kept".into()));
+            Ok(())
+        });
+        assert!(matches!(result, Err(EditError::Rejected(_))), "the sink vetoes");
+        assert_eq!((rec.before.get(), rec.after.get()), (1, 0));
+        assert!(!layer.is_dirty());
+        Ok(())
+    }
+
     /// A removed sink no longer fires.
     #[test]
     fn layer_sink_removed() {
@@ -2716,7 +3145,7 @@ pub(crate) mod tests {
         assert!(std::fs::metadata(&usdz_path)?.len() > 0);
 
         // The usdz should contain an entry we can read back.
-        let archive = crate::usdz::Archive::open(&usdz_path)?;
+        let archive = usdz::Archive::open(&usdz_path)?;
         let name = archive.root_entry()?.expect("usdz has a layer");
         assert!(name.ends_with(".usdc"));
         Ok(())
@@ -2743,14 +3172,14 @@ pub(crate) mod tests {
         // Writer chose binary for `.usd` — first bytes must be the USDC magic.
         let bytes = std::fs::read(&path)?;
         assert!(
-            bytes.starts_with(crate::usdc::MAGIC),
+            bytes.starts_with(usdc::MAGIC),
             "writer should emit binary for .usd, got magic {:?}",
-            &bytes[..crate::usdc::MAGIC.len().min(bytes.len())],
+            &bytes[..usdc::MAGIC.len().min(bytes.len())],
         );
 
-        // The registry's content-sniff must accept it as binary.
+        // The `.usd` format reads it back as the crate.
         let round = sdf::LayerRegistry::default()
-            .open_layer(path.to_str().unwrap())?
+            .open_layer(path.to_str().unwrap(), ar::ResolverContext::empty())?
             .expect("the layer opens");
         let round = round.data();
         assert_eq!(round.spec_type(&bar), Some(SpecType::Prim));
@@ -2825,11 +3254,20 @@ pub(crate) mod tests {
         use crate::sdf::{self, SpecType};
         let mut data = sdf::Data::new();
         data.create_spec(sdf::Path::abs_root(), SpecType::PseudoRoot);
-        // A non-anonymous layer whose identifier is not an absolute file path
-        // (a scheme-style asset identifier) cannot be saved to its identifier.
+        // A layer with no resolver is written through a DefaultResolver,
+        // which writes no location of another scheme.
         let mut layer = sdf::Layer::new("scheme://host/x.usda", Box::new(data));
         let err = layer.save().unwrap_err();
-        assert!(err.to_string().contains("absolute file path"));
+        assert!(
+            matches!(&err, ExportError::Create { source, .. } if source.kind() == io::ErrorKind::Unsupported),
+            "{err:?}"
+        );
+
+        let mut data = sdf::Data::new();
+        data.create_spec(sdf::Path::abs_root(), SpecType::PseudoRoot);
+        let mut relative = sdf::Layer::new("rel/x.usda", Box::new(data));
+        let err = relative.save().unwrap_err();
+        assert!(matches!(&err, ExportError::NoLocation { .. }), "{err:?}");
     }
 
     #[test]
@@ -3503,8 +3941,8 @@ pub(crate) mod tests {
 
     /// Puts `layer` behind a resolver that opens every asset to what `open`
     /// gives, as if the layer had been read through it.
-    fn opened_through(layer: &mut Layer, open: impl Fn() -> io::Result<Box<dyn ar::Asset>> + 'static) {
-        layer.resolver = Some(Rc::new(ar::tests::TestResolver(open)));
+    fn opened_through(layer: &mut Layer, open: impl Fn() -> io::Result<Box<dyn ar::Asset>> + Send + Sync + 'static) {
+        layer.resolver = Some(Arc::new(ar::tests::TestResolver(open)));
     }
 
     /// A layer read from its file is clean, a committed edit makes it dirty,
@@ -3535,15 +3973,18 @@ pub(crate) mod tests {
     /// for a mapping when `mapping` is set, and for bytes in memory
     /// otherwise. `sources` collects a handle that is shared with each
     /// source made; its count tells whether a view of the source lives.
-    fn shared_asset(bytes: Vec<u8>, mapping: bool, sources: &RefCell<Vec<ar::tests::AdviceLog>>) -> Box<dyn ar::Asset> {
+    fn shared_asset(bytes: Vec<u8>, mapping: bool, sources: &Mutex<Vec<ar::tests::AdviceLog>>) -> Box<dyn ar::Asset> {
         let (buffer, log) = ar::tests::recording_source(bytes, mapping);
-        sources.borrow_mut().push(log);
+        tf::lock(sources).push(log);
         Box::new(io::Cursor::new(ar::AssetBuffer::Shared(buffer)))
     }
 
     /// How many of `sources` a view still holds alive.
-    fn live_sources(sources: &RefCell<Vec<ar::tests::AdviceLog>>) -> usize {
-        sources.borrow().iter().filter(|log| Arc::strong_count(log) > 1).count()
+    fn live_sources(sources: &Mutex<Vec<ar::tests::AdviceLog>>) -> usize {
+        tf::lock(sources)
+            .iter()
+            .filter(|log| Arc::strong_count(log) > 1)
+            .count()
     }
 
     /// A save through the registry puts the layer on the mapping the
@@ -3552,14 +3993,14 @@ pub(crate) mod tests {
     fn save_remaps() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (path, mut layer) = edited_fixture(dir.path())?;
-        let sources = Rc::new(RefCell::new(Vec::new()));
+        let sources = Arc::new(Mutex::new(Vec::new()));
         opened_through(&mut layer, {
-            let (path, sources) = (path.clone(), Rc::clone(&sources));
+            let (path, sources) = (path.clone(), Arc::clone(&sources));
             move || Ok(shared_asset(fs::read(&path)?, true, &sources))
         });
 
         layer.save()?;
-        assert_eq!(sources.borrow().len(), 1, "the saved file is opened once");
+        assert_eq!(tf::lock(&sources).len(), 1, "the saved file is opened once");
         assert_eq!(live_sources(&sources), 1, "the layer holds the mapping");
         assert_eq!(world_kind(&layer), Some(tf::Token::from("component")));
         let size = layer.data().field(&Path::new("/World.size")?, "default")?;
@@ -3580,14 +4021,14 @@ pub(crate) mod tests {
             move |_: &str, _: &ChangeList| fired.set(fired.get() + 1)
         });
         let before = fs::read(&path)?;
-        let sources = Rc::new(RefCell::new(Vec::new()));
+        let sources = Arc::new(Mutex::new(Vec::new()));
         opened_through(&mut layer, {
-            let sources = Rc::clone(&sources);
+            let sources = Arc::clone(&sources);
             move || Ok(shared_asset(before.clone(), true, &sources))
         });
 
         layer.save()?;
-        assert_eq!(sources.borrow().len(), 1);
+        assert_eq!(tf::lock(&sources).len(), 1);
         assert_eq!(live_sources(&sources), 0, "the stale mapping is let go");
         assert_eq!(world_kind(&layer), Some(tf::Token::from("component")));
         assert_eq!(fired.get(), 0, "a save is not a layer change");
@@ -3604,14 +4045,14 @@ pub(crate) mod tests {
     fn save_skips_heap() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (path, mut layer) = edited_fixture(dir.path())?;
-        let sources = Rc::new(RefCell::new(Vec::new()));
+        let sources = Arc::new(Mutex::new(Vec::new()));
         opened_through(&mut layer, {
-            let sources = Rc::clone(&sources);
+            let sources = Arc::clone(&sources);
             move || Ok(shared_asset(fs::read(&path)?, false, &sources))
         });
 
         layer.save()?;
-        assert_eq!(sources.borrow().len(), 1);
+        assert_eq!(tf::lock(&sources).len(), 1);
         assert_eq!(live_sources(&sources), 0);
         assert_eq!(world_kind(&layer), Some(tf::Token::from("component")));
         Ok(())
@@ -3645,11 +4086,11 @@ pub(crate) mod tests {
 
         let dir = tempfile::tempdir()?;
         let (path, mut layer) = edited_fixture(dir.path())?;
-        let (opens, reads) = (Rc::new(Cell::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (opens, reads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         opened_through(&mut layer, {
-            let (opens, reads) = (Rc::clone(&opens), Arc::clone(&reads));
+            let (opens, reads) = (Arc::clone(&opens), Arc::clone(&reads));
             move || {
-                opens.set(opens.get() + 1);
+                opens.fetch_add(1, Ordering::Relaxed);
                 Ok(Box::new(Counting(
                     io::Cursor::new(fs::read(&path)?),
                     Arc::clone(&reads),
@@ -3658,7 +4099,7 @@ pub(crate) mod tests {
         });
 
         layer.save()?;
-        assert_eq!(opens.get(), 1);
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
         assert_eq!(reads.load(Ordering::Relaxed), 0);
         assert_eq!(world_kind(&layer), Some(tf::Token::from("component")));
         Ok(())
@@ -3685,11 +4126,11 @@ pub(crate) mod tests {
     fn save_replace_failure() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (path, mut layer) = edited_fixture(dir.path())?;
-        let opens = Rc::new(Cell::new(0));
+        let opens = Arc::new(AtomicUsize::new(0));
         opened_through(&mut layer, {
-            let opens = Rc::clone(&opens);
+            let opens = Arc::clone(&opens);
             move || {
-                opens.set(opens.get() + 1);
+                opens.fetch_add(1, Ordering::Relaxed);
                 Err(io::Error::from(io::ErrorKind::NotFound))
             }
         });
@@ -3698,7 +4139,7 @@ pub(crate) mod tests {
 
         let error = layer.save().expect_err("the replacement fails");
         assert!(matches!(error, ExportError::Replace { .. }), "{error:?}");
-        assert_eq!(opens.get(), 0);
+        assert_eq!(opens.load(Ordering::Relaxed), 0);
         assert_eq!(world_kind(&layer), Some(tf::Token::from("component")));
         Ok(())
     }
@@ -3719,9 +4160,17 @@ pub(crate) mod tests {
         // file beside it.
         let resolver = unsafe { ar::DefaultResolver::new().map_files() };
         let registry = sdf::LayerRegistry::new(Box::new(resolver));
-        let identifier = sdf::absolute_path_at(&registry, None, &path.to_string_lossy());
-        let mut editing = registry.open_layer(&identifier)?.expect("the layer resolves");
-        let other = registry.open_layer(&identifier)?.expect("the layer resolves");
+        let identifier = sdf::absolute_path_at(
+            registry.view(ar::ResolverContext::empty()),
+            None,
+            &path.to_string_lossy(),
+        );
+        let mut editing = registry
+            .open_layer(&identifier, ar::ResolverContext::empty())?
+            .expect("the layer resolves");
+        let other = registry
+            .open_layer(&identifier, ar::ResolverContext::empty())?
+            .expect("the layer resolves");
         set_component(&mut editing);
 
         editing.save()?;

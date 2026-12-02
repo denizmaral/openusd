@@ -1,7 +1,9 @@
 //! Scene description foundations.
 //!
-//! This module contains common data types used by parsers.
-//! Roughly this correspond to C++ SDF module <https://openusd.org/dev/api/sdf_page_front.html>
+//! The scene description data model and its built-in file formats, as C++
+//! `Sdf` holds them (<https://openusd.org/dev/api/sdf_page_front.html>): text
+//! in [`usda`], binary in [`usdc`], either one in [`UsdFileFormat`], and
+//! packages in [`usdz`].
 
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
@@ -33,6 +35,10 @@ pub mod schema;
 pub mod sink;
 mod spec;
 mod unit;
+mod usd_format;
+pub mod usda;
+pub mod usdc;
+pub mod usdz;
 mod value_type;
 
 pub(crate) use anchor::{HeldListing, Listing, ReadListing, absolute_path_at, absolute_path_with, held_packages};
@@ -52,19 +58,21 @@ pub use copy::{
 pub(crate) use copy::{author_spec, child_slot, is_children_field, is_ordered_children, join_child};
 pub(crate) use data::mask_of;
 pub use data::{AbstractData, CowData, Data, DataError, Patch};
+pub(crate) use data::{field_kinds, field_sample, field_times};
 pub use expr::{Evaluation, EvaluationValue, Expr, ExprError, StringEvaluation, StringSegment};
-pub use file_format::{FileFormat, FileFormatCaps, FormatError, PackageFiles, WriteSeek, Written};
+pub use file_format::{FileFormat, FileFormatArgs, FileFormatCaps, FormatError, Read, WriteSeek, Written};
 pub use handle::{AttributeHandle, PrimHandle, PseudoRootHandle, RelationshipHandle};
 pub use layer::{
     AuthoringError, CommittedLayerChange, EditError, ExportError, Layer, LayerEdit, LayerSink, LayerSinkId,
     PendingLayerChange, default_prim_path,
 };
-pub(crate) use layer::{TargetLayer, dry_run_layers, edit_layers};
+pub(crate) use layer::{Content, TargetLayer, dry_run_layers, edit_layers, effective_time_codes_per_second};
 pub use layer_registry::LayerRegistry;
-pub(crate) use layer_registry::{LoadedLayer, PreparedLayer, Presence};
-pub use layer_store::{AdoptError, LayerError, LayerGuard, LayerHandle};
+pub(crate) use layer_registry::{LargeLayers, LargeReads, LoadedLayer, PreparedLayer, Presence, ReadAhead};
+pub use layer_store::{AdoptError, LayerError, LayerGuard, LayerHandle, LayerKey};
 pub(crate) use layer_store::{
-    Held, HeldCell, HeldMut, LayerStore, PackageListings, StoreRead, Subscription, SweepHold,
+    Contents, Held, HeldCell, HeldMut, LayerStore, LivePackages, PackageListings, SlotKey, StoreRead, Subscription,
+    SweepHold,
 };
 pub use ordering::{apply_ordering, element_cmp, order_properties, reorder};
 pub use path::{
@@ -75,16 +83,17 @@ pub use path_expr::{EvalError, ExpressionReference, PathExpression, PathPattern,
 pub(crate) use path_table::Covering;
 pub use path_table::PathTable;
 pub use schema::{
-    ANY_TYPE, ChildrenKey, FieldKey, FieldType, folds_list_ops, is_vector_field, registered_field_type,
-    schema_field_type,
+    ANY_TYPE, ChildrenKey, FieldKey, FieldType, folds_list_ops, is_vector_field, property_fallback,
+    registered_field_type, schema_field_type,
 };
-pub(crate) use spec::prim_chain;
 pub use spec::{
     AttributeSpec, AttributeSpecMut, AttributeSpecRef, PrimSpec, PrimSpecMut, PrimSpecRef, PropertySpec,
     PropertySpecMut, PropertySpecRef, PseudoRootSpec, PseudoRootSpecMut, PseudoRootSpecRef, RelationshipSpec,
     RelationshipSpecMut, RelationshipSpecRef, Spec, SpecData, SpecError, SpecMut, SpecRef, SpecType,
 };
+pub(crate) use spec::{declare_prim, declare_property, holds_only_required, prim_chain, remove_inert};
 pub use unit::{Unit, UnitCategory};
+pub use usd_format::UsdFileFormat;
 pub use value_type::{Dimensions, Role, ValueTypeError, ValueTypeName};
 
 #[repr(i32)]
@@ -236,12 +245,14 @@ impl LayerOffset {
     /// a sample map is keyed by: an attribute authoring `timecode t = 5` in a
     /// layer sublayered with `(offset = 10; scale = 2)` resolves to `20` on the
     /// stage. The timecodes a value holds at the reach of
-    /// [`try_transform`](Value::try_transform) are retimed, and a sample map's
-    /// times with them.
+    /// [`try_transform`](Value::try_transform) are retimed, a sample map's
+    /// times with them, and a spline's knots.
     ///
     /// `None` where nothing is retimed: a value that holds no time, and any
-    /// value at all under the identity offset. A sample map holds times
-    /// whatever its samples hold, so any other offset retimes one.
+    /// value at all under the identity offset. A sample map and a spline hold
+    /// times whatever their values are, so any other offset retimes one. A
+    /// spline cannot run backwards, and an offset whose scale is not positive
+    /// leaves it as it is.
     pub fn apply_to_value(&self, value: &Value) -> Option<Value> {
         if self.is_identity() {
             return None;
@@ -257,6 +268,11 @@ impl LayerOffset {
                 let mut samples = samples.clone();
                 self.apply_to_samples(&mut samples);
                 Some(Value::TimeSamples(samples))
+            }
+            Value::Spline(spline) => {
+                let mut spline = spline.clone();
+                spline.retime(self.offset, self.scale).ok()?;
+                Some(Value::Spline(spline))
             }
             _ => None,
         })
@@ -287,27 +303,6 @@ impl LayerOffset {
         if self.scale < 0.0 {
             samples.reverse();
         }
-    }
-
-    /// Interpolates a sample map at stage `time`, returning the result in stage
-    /// time.
-    ///
-    /// `samples` stays in its authoring layer's frame: `time` maps backwards
-    /// through this offset to select and blend the samples, and the interpolated
-    /// value maps forward again through [`apply_to_value`](Self::apply_to_value).
-    /// The lerp fraction is invariant under an affine offset, so the result is
-    /// the one stage-frame samples would give, and a per-time query allocates
-    /// only the value it returns.
-    ///
-    /// `interp` supplies the interpolation policy, which lives above this tier.
-    pub fn sample_in_stage_time(
-        &self,
-        samples: &TimeSampleMap,
-        time: f64,
-        interp: impl Fn(&TimeSampleMap, f64) -> Option<Value>,
-    ) -> Option<Value> {
-        let value = interp(samples, self.inverse().apply(time))?;
-        Some(self.apply_to_value(&value).unwrap_or(value))
     }
 
     /// Returns the inverse offset, undoing [`apply`](Self::apply): if `self`
@@ -400,6 +395,25 @@ impl Hash for Payload {
     }
 }
 
+/// A payload to the default prim of the layer at `asset_path`, with no layer
+/// offset, as C++ `SdfPayload`'s constructor defaults one.
+impl From<String> for Payload {
+    fn from(asset_path: String) -> Self {
+        Self {
+            asset_path,
+            ..Default::default()
+        }
+    }
+}
+
+/// A payload to the default prim of the layer at `asset_path`; see the
+/// `From<String>` conversion.
+impl From<&str> for Payload {
+    fn from(asset_path: &str) -> Self {
+        asset_path.to_owned().into()
+    }
+}
+
 /// Represents a reference and all its meta data.
 ///
 /// A reference is expressed on a prim in a given layer and it identifies a
@@ -438,6 +452,26 @@ impl Hash for Reference {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.asset_path.hash(state);
         self.prim_path.hash(state);
+    }
+}
+
+/// A reference to the default prim of the layer at `asset_path`, with no
+/// layer offset or custom data, as C++ `SdfReference`'s constructor defaults
+/// one.
+impl From<String> for Reference {
+    fn from(asset_path: String) -> Self {
+        Self {
+            asset_path,
+            ..Default::default()
+        }
+    }
+}
+
+/// A reference to the default prim of the layer at `asset_path`; see the
+/// `From<String>` conversion.
+impl From<&str> for Reference {
+    fn from(asset_path: &str) -> Self {
+        asset_path.to_owned().into()
     }
 }
 
@@ -487,6 +521,34 @@ pub fn normalize_sample_times(times: &mut Vec<f64>) {
     times.dedup_by(|a, b| compare_sample_times(*a, *b).is_eq());
 }
 
+/// Returns the pair of `times` that brackets `time`, or `None` when `times`
+/// is empty.
+///
+/// The pair collapses to one repeated time when `time` is at or beyond an end
+/// sample, or lands exactly on a sample; otherwise `lower < time < upper`.
+/// C++ finds the pair the same way for a layer
+/// (`SdfLayer::GetBracketingTimeSamplesForPath`) and for an attribute
+/// (`UsdAttribute::GetBracketingTimeSamples`).
+///
+/// `times` must be ordered as the times of a [`TimeSampleMap`] are, and
+/// `time` is compared in that same order, so a query outside the sampled
+/// range, a NaN included, pairs with the end on its sign bit's side.
+pub fn bracketing_time_samples(times: &[f64], time: f64) -> Option<(f64, f64)> {
+    bracketing_indices(times, time).map(|(lower, upper)| (times[lower], times[upper]))
+}
+
+/// Returns where in `times` the pair [`bracketing_time_samples`] finds for
+/// `time` sits, or `None` when `times` is empty.
+pub(crate) fn bracketing_indices(times: &[f64], time: f64) -> Option<(usize, usize)> {
+    let last = times.len().checked_sub(1)?;
+    Some(match times.binary_search_by(|t| compare_sample_times(*t, time)) {
+        Ok(at) => (at, at),
+        Err(0) => (0, 0),
+        Err(after) if after > last => (last, last),
+        Err(upper) => (upper - 1, upper),
+    })
+}
+
 /// Orders `samples` as a [`TimeSampleMap`] requires. A repeated time keeps
 /// the spelling it was first given and the sample it was last given, as
 /// assigning into C++'s `std::map` does, so the two zeros collapse the way
@@ -529,6 +591,21 @@ pub type LayerData = Box<dyn AbstractData>;
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn bracketing_pairs() {
+        let times = [0.0, 10.0, 20.0];
+        assert_eq!(bracketing_time_samples(&[], 5.0), None);
+        assert_eq!(bracketing_time_samples(&times, -5.0), Some((0.0, 0.0)));
+        assert_eq!(bracketing_time_samples(&times, 10.0), Some((10.0, 10.0)));
+        assert_eq!(bracketing_time_samples(&times, 15.0), Some((10.0, 20.0)));
+        assert_eq!(bracketing_time_samples(&times, 25.0), Some((20.0, 20.0)));
+        assert_eq!(
+            bracketing_time_samples(&times, -0.0),
+            Some((0.0, 0.0)),
+            "the two zeros are one time"
+        );
+    }
 
     #[test]
     fn normalize_sample_times_order() {

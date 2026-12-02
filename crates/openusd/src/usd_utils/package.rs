@@ -2,21 +2,24 @@
 //! [`discover`] finds, each given one entry, rewritten to reach each other
 //! there, and written out.
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Seek, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use super::discover::{Content, Discover, Discovery, Placement, Root, Source, Use, discover};
-use super::walk::{Visit, apply_edits, visit_asset_paths};
+use super::walk::{AssetKinds, Visit, apply_edits, visit_asset_paths};
 use crate::sdf::{self, AbstractData};
+use crate::tf::par::*;
 use crate::usd::Stage;
-use crate::{Error, Result, ar, pcp, tf, usdz};
+use crate::{Error, Result, ar, pcp, sdf::usdz, tf};
 
 /// Writes `root` and everything it depends on into a new USDZ package at
 /// `usdz_file_path`, as C++ `UsdUtilsCreateNewUsdzPackage` does. Returns the
-/// layer dependencies that did not resolve and were left out, as C++ warns
-/// about them.
+/// layer dependencies that did not resolve and the external dependencies
+/// that could not be placed, which were left out, as C++ warns about them.
 ///
 /// The dependencies are the ones [`all_dependencies`] walks, plus
 /// deleted reference and payload items, so a delete still matches its target
@@ -41,6 +44,15 @@ use crate::{Error, Result, ar, pcp, tf, usdz};
 /// later path to it, from wherever it is authored, is rewritten to the entry
 /// it already has. That keeps a reference deleted in one layer matching the
 /// one another layer adds.
+///
+/// The [external dependencies](sdf::Layer::external_dependencies) of a
+/// layer, such as the documents a `.mtlx` layer includes, are stored beside
+/// its entry where they lie beside its file, as C++
+/// `UsdUtils_AssetLocalizationPackage` stores them, since the layer reaches
+/// them there, in a rebuilt package too. One the package holding the layer
+/// holds is in place already. One elsewhere, one that does not open, one
+/// whose entry holds another file, and those of a layer read from inside a
+/// package that lie outside it, are left out.
 ///
 /// A `.usdz` dependency is stored whole, as a package nested in the new one.
 /// The layers in it that `stage` holds, at any depth of nesting, are
@@ -85,7 +97,11 @@ pub fn create_usdz_package<'a>(
                 name: String::new(),
                 reason: "is missing: a root read from nowhere needs first_layer_name to name the package's default layer",
             })?;
-        ar::split_file_name(location).1.to_owned()
+        let resolver = graph.layer_registry().resolver();
+        entry_name(with_extension(
+            ar::file_name_of(location, ar::split_file_name(location).1).into_owned(),
+            &resolver.extension(location),
+        ))
     };
     if !usdz::is_layer_name(&name) {
         return Err(usdz::ArchiveError::InvalidEntryName {
@@ -94,11 +110,23 @@ pub fn create_usdz_package<'a>(
         }
         .into());
     }
-    let entries = assign_entries(&discovery, &name, HashSet::new());
+    if !ar::is_entry_path(&name) {
+        return Err(usdz::ArchiveError::InvalidEntryName {
+            name,
+            reason: "has brackets a package path would read as its own",
+        }
+        .into());
+    }
+    let resolver = graph.layer_registry().resolver();
+    let entries = assign_entries(resolver, &discovery, &name, HashSet::new());
+    let external = external_entries(resolver, &discovery, &entries, None, &HashSet::new(), &mut skipped);
 
     let mut temp = tf::SafeOutputFile::create(usdz_file_path.as_ref())?;
     let mut archive = usdz::ArchiveWriter::new(temp.file());
-    write_entries(&graph, &discovery, &entries, &mut archive)?;
+    write_entries(&graph, &discovery, &entries, &mut archive, &mut skipped)?;
+    for (entry, bytes) in external {
+        archive.add_layer(&entry, &bytes)?;
+    }
     archive.finish()?;
     temp.persist()?;
     Ok(skipped)
@@ -123,8 +151,14 @@ struct Entries {
 /// tile found through it takes the name the set's entry gives its number. A
 /// tile a set has placed stays there; a later set sharing it stores it again
 /// under its own name. `reserved` holds the entry names already in use, every
-/// entry of a package being rebuilt.
-fn assign_entries(discovery: &Discovery<'_>, first_name: &str, reserved: HashSet<String>) -> Entries {
+/// entry of a package being rebuilt. `resolver` reads the extensions moved
+/// entries keep.
+fn assign_entries(
+    resolver: &dyn ar::Resolver,
+    discovery: &Discovery<'_>,
+    first_name: &str,
+    reserved: HashSet<String>,
+) -> Entries {
     let mut entries: Vec<String> = Vec::with_capacity(discovery.sources.len());
     let mut again = Vec::new();
     let mut taken = reserved;
@@ -137,8 +171,9 @@ fn assign_entries(discovery: &Discovery<'_>, first_name: &str, reserved: HashSet
             Placement::Root => first_name.to_owned(),
             Placement::Entry(name) => name.clone(),
             Placement::Named { by, path } => kept_entry(&entries[*by], path)
-                .filter(|entry| free(entry))
-                .unwrap_or_else(|| moved_entry(&mut directories, moved_name(source), free)),
+                .map(|entry| with_extension(entry, &resolver.extension(located(source))))
+                .filter(|entry| ar::is_entry_path(entry) && free(entry))
+                .unwrap_or_else(|| moved_entry(&mut directories, moved_name(resolver, source), free)),
             Placement::Tile { of, number } => ar::UdimPath::parse(&entries[*of])
                 .expect("a set's entry keeps its pattern")
                 .tile(*number),
@@ -172,6 +207,76 @@ fn assign_entries(discovery: &Discovery<'_>, first_name: &str, reserved: HashSet
     }
 }
 
+/// The entry and bytes of each external dependency of a layer a scope
+/// stores (C++ `_AddExternalAssetDependenciesToPackage`): its path from the
+/// layer's directory, taken from the layer's entry. In the scope of the
+/// package at `package`, a dependency inside that package is in place
+/// already. `reserved` holds the names of the entries the package has. A
+/// dependency that lies elsewhere, that of a layer read from inside a
+/// package, one whose entry would be no entry name, one whose entry holds
+/// another file, and one that does not open, are pushed onto `skipped`. One
+/// whose entry holds it already is stored there once.
+fn external_entries(
+    resolver: &dyn ar::Resolver,
+    discovery: &Discovery<'_>,
+    entries: &Entries,
+    package: Option<&str>,
+    reserved: &HashSet<String>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, Vec<u8>)> {
+    // What each entry holds, by location; an entry the package has holds
+    // none the walk knows.
+    let mut stored: HashMap<Cow<'_, str>, &str> = reserved
+        .iter()
+        .map(|entry| (Cow::Borrowed(entry.as_str()), ""))
+        .collect();
+    for (source, entry) in discovery.sources.iter().zip(&entries.by_source) {
+        stored.insert(Cow::Borrowed(entry), located(source));
+    }
+    for (index, entry) in &entries.again {
+        stored.insert(Cow::Borrowed(entry), located(&discovery.sources[*index]));
+    }
+    let mut external = Vec::new();
+    for (source, entry) in discovery.sources.iter().zip(&entries.by_source) {
+        let Content::Layer { layer, .. } = &source.content else {
+            continue;
+        };
+        let directory = layer
+            .resolved_path()
+            .filter(|path| !ar::is_package_relative_path(path))
+            .and_then(|path| Path::new(path).parent());
+        for dependency in layer.external_dependencies() {
+            let inside = ar::split_package_relative_path_outer(dependency.as_str())
+                .is_some_and(|(outer, _)| Some(outer.as_str()) == package);
+            if inside {
+                continue;
+            }
+            let target = directory
+                .and_then(|directory| Path::new(dependency.as_str()).strip_prefix(directory).ok())
+                .and_then(|relative| ar::join_within_package(ar::packaged_parent(entry), &relative.to_string_lossy()))
+                .filter(|target| ar::is_entry_path(target));
+            let placed = target.filter(|target| match stored.get(target.as_str()) {
+                Some(&held) => held == dependency.as_str(),
+                None => true,
+            });
+            let Some(target) = placed else {
+                skipped.push(dependency.to_string());
+                continue;
+            };
+            if stored.contains_key(target.as_str()) {
+                continue;
+            }
+            let Ok(bytes) = read_asset(resolver, dependency) else {
+                skipped.push(dependency.to_string());
+                continue;
+            };
+            stored.insert(Cow::Owned(target.clone()), dependency.as_str());
+            external.push((target, bytes));
+        }
+    }
+    external
+}
+
 /// Whether `entry` is free for `source`, given the `entries` assigned so far
 /// and the names `taken`: for a set of tiles, each tile's name under the
 /// entry is unused, or is the entry its tile already has.
@@ -191,8 +296,10 @@ fn free(source: &Source<'_>, entry: &str, entries: &[String], taken: &HashSet<St
 /// spelled with `/` as every entry is: the split before its file name, or
 /// for a set of tiles before the pattern's directory, which keeps a pattern
 /// in a directory with the name. For a source inside a package, the split and
-/// the name fall within its innermost packaged path.
-fn moved_name<'s>(source: &'s Source<'_>) -> (&'s str, String) {
+/// the name fall within its innermost packaged path. The name ends in the
+/// extension `resolver` reads in the source's location, which tells the
+/// entry's format where the package is read, and is an [`entry_name`].
+fn moved_name<'s>(resolver: &dyn ar::Resolver, source: &'s Source<'_>) -> (&'s str, String) {
     let identifier = source.identifier.as_str();
     let span = ar::innermost_span(identifier);
     let before = match &source.content {
@@ -203,7 +310,43 @@ fn moved_name<'s>(source: &'s Source<'_>) -> (&'s str, String) {
     };
     let (directory, _) = ar::split_file_name(&identifier[span.start..before]);
     let split = span.start + directory.len();
-    (&identifier[..split], identifier[split..span.end].replace('\\', "/"))
+    let name = ar::file_name_of(identifier, &identifier[split..span.end]).replace('\\', "/");
+    (
+        &identifier[..split],
+        entry_name(with_extension(name, &resolver.extension(located(source)))),
+    )
+}
+
+/// `name`, with its brackets replaced with `_` where a package path would
+/// read them as its own ([`ar::is_entry_path`]): `texture[1]` is
+/// `texture_1_`.
+fn entry_name(name: String) -> String {
+    if ar::is_entry_path(&name) {
+        return name;
+    }
+    name.replace(['[', ']'], "_")
+}
+
+/// Where `source` was read from, or its identifier for one read from
+/// nowhere: the spelling whose extension tells its format.
+fn located<'s>(source: &'s Source<'_>) -> &'s str {
+    source.content.location().unwrap_or(&source.identifier)
+}
+
+/// `name` ending in `.extension`: cut after the extension where it appears
+/// in the name (`scene.usdz?rev=2` gives `scene.usdz`), else added. A name
+/// already ending in it, or no extension, keeps the name.
+fn with_extension(name: String, extension: &str) -> String {
+    let dotted = format!(".{extension}");
+    if extension.is_empty() || name.to_ascii_lowercase().ends_with(&dotted.to_ascii_lowercase()) {
+        return name;
+    }
+    if let Some(at) = name.to_ascii_lowercase().rfind(&dotted.to_ascii_lowercase()) {
+        return name[..at + dotted.len()].to_owned();
+    }
+    let mut name = name;
+    name.push_str(&dotted);
+    name
 }
 
 /// The entry a moved source takes: its `name` in the numbered directory of
@@ -225,88 +368,243 @@ fn moved_entry(
 }
 
 /// Writes every stored source of the root scope to `archive` at its entry,
-/// in source order.
-///
-/// TODO(rayon): each entry's bytes are produced independently of the others;
-/// only the writes are in order.
+/// in source order. With threads to share the work, the bytes of a window of
+/// entries, twice as many as the pool has threads, are produced on the pool
+/// at once; otherwise each entry's bytes are produced as it is written. The
+/// window bounds the bytes held. A package among them is rebuilt on the
+/// calling thread. Every entry's bytes are produced in one resolver cache
+/// scope, which shares the one open on the calling thread.
 fn write_entries<W: Write + Seek>(
     graph: &pcp::LayerGraph,
     discovery: &Discovery<'_>,
     entries: &Entries,
     archive: &mut usdz::ArchiveWriter<W>,
+    skipped: &mut Vec<String>,
 ) -> Result<()> {
-    for (index, source) in discovery
+    let stored: Vec<(&Source<'_>, &str)> = discovery
         .sources
         .iter()
-        .enumerate()
-        .filter(|(_, source)| source.stored())
-    {
-        let bytes = source_bytes(graph, source, &entries.by_source[index], &entries.by_source, None)?;
-        archive.add_layer(&entries.by_source[index], &bytes)?;
-    }
-    for (index, entry) in &entries.again {
-        let bytes = source_bytes(graph, &discovery.sources[*index], entry, &entries.by_source, None)?;
-        archive.add_layer(entry, &bytes)?;
+        .zip(&entries.by_source)
+        .filter(|(source, _)| source.stored())
+        .map(|(source, entry)| (source, entry.as_str()))
+        .chain(
+            entries
+                .again
+                .iter()
+                .map(|(index, entry)| (&discovery.sources[*index], entry.as_str())),
+        )
+        .collect();
+    let registry = graph.layer_registry();
+    let resolver = registry.resolver();
+    let formats = registry.formats();
+    let formats: &[&'static dyn sdf::FileFormat] = &formats;
+    let scope = ar::CacheScope::begin();
+    let cache = scope.handle();
+    let window = match tf::par::is_parallel() {
+        true => 2 * tf::par::threads(),
+        false => 1,
+    };
+    for window in stored.chunks(window) {
+        let jobs: Vec<_> = window.iter().map(|&(source, entry)| (Job::of(source), entry)).collect();
+        let produced: Vec<_> = jobs
+            .maybe_par_iter()
+            .map(|(job, entry)| {
+                let job = job.as_ref()?;
+                let _scope = ar::CacheScope::begin_shared(&cache);
+                Some(job.bytes(resolver, formats, entry, &entries.by_source, None))
+            })
+            .collect();
+        for (&(source, entry), produced) in window.iter().zip(produced) {
+            let bytes = match produced {
+                Some(bytes) => bytes?,
+                None => source_bytes(graph, source, entry, &entries.by_source, None, skipped)?,
+            };
+            archive.add_layer(entry, &bytes)?;
+        }
     }
     Ok(())
+}
+
+/// What the bytes of a layer or file source are produced from, which a
+/// thread of the pool can read.
+enum Job<'s> {
+    /// A layer, rewritten or copied.
+    Layer(StoredLayer<'s>),
+    /// Any other file, copied from where it resolved.
+    Asset(&'s ar::ResolvedPath),
+}
+
+impl<'s> Job<'s> {
+    /// The job of `source`, or `None` for a package, which is rebuilt on
+    /// the calling thread, and a set of tiles, which is stored as no entry.
+    fn of(source: &'s Source<'_>) -> Option<Self> {
+        match &source.content {
+            Content::Layer { layer, uses } => Some(Self::Layer(StoredLayer::new(layer, uses))),
+            Content::Asset(resolved) => Some(Self::Asset(resolved)),
+            Content::Package { .. } | Content::Tiles(_) => None,
+        }
+    }
+
+    /// The bytes the source is stored as at `location`, its scope's sources
+    /// at `entries` ([`source_bytes`]); `original` is its bytes as an entry
+    /// of the enclosing package.
+    fn bytes(
+        &self,
+        resolver: &dyn ar::Resolver,
+        formats: &[&'static dyn sdf::FileFormat],
+        location: &str,
+        entries: &[String],
+        original: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        match (self, original) {
+            (Self::Layer(layer), original) => layer.bytes(resolver, formats, location, entries, original),
+            (Self::Asset(_), Some(bytes)) => Ok(bytes),
+            (Self::Asset(resolved), None) => read_asset(resolver, resolved),
+        }
+    }
+}
+
+/// A layer source as its bytes are produced: the layer's content, shared
+/// with the layer, and what else they read of the layer.
+struct StoredLayer<'s> {
+    /// What the layer holds.
+    content: Arc<sdf::Content>,
+    /// Where the layer anchors the paths it authors.
+    anchor: Option<ar::ResolvedPath>,
+    /// Whether the layer holds unsaved edits.
+    dirty: bool,
+    /// The file the layer was read from.
+    real_path: &'s str,
+    /// The source each path the layer authors leads to.
+    uses: &'s HashMap<String, Use>,
+}
+
+impl<'s> StoredLayer<'s> {
+    /// The source `layer`, whose paths lead where `uses` says.
+    fn new(layer: &'s sdf::Layer, uses: &'s HashMap<String, Use>) -> Self {
+        Self {
+            content: layer.shared_content(),
+            anchor: layer.anchor_location(),
+            dirty: layer.is_dirty(),
+            real_path: layer.real_path(),
+            uses,
+        }
+    }
+
+    /// The layer stored at `location`, its scope's sources at `entries`,
+    /// with its paths rewritten to reach their entries; `original` is its
+    /// bytes as an entry of the enclosing package.
+    fn bytes(
+        &self,
+        resolver: &dyn ar::Resolver,
+        formats: &[&'static dyn sdf::FileFormat],
+        location: &str,
+        entries: &[String],
+        original: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let kinds = AssetKinds {
+            resolver,
+            formats,
+            anchor: self.anchor.as_ref(),
+        };
+        let data = self.content.data();
+        let edits = visit_asset_paths(kinds, data, self.content.identifier(), Visit::DISCOVER, |asset| {
+            Ok(rewrite(location, asset.path, self.uses, entries))
+        })?;
+        if edits.is_empty()
+            && !self.dirty
+            && sdf::LayerRegistry::export_format(formats, location, ar::extension(location)).is_err()
+        {
+            // A layer its format cannot write, unedited and with no path to
+            // rewrite, is stored as it was read, as C++ copies an unmodified
+            // layer from its real path.
+            return match original {
+                Some(bytes) => Ok(bytes),
+                None => read_asset(resolver, &ar::ResolvedPath::new(self.real_path)),
+            };
+        }
+        if edits.is_empty() {
+            serialize(formats, data, location)
+        } else {
+            let mut data = sdf::Data::from_abstract(data)?;
+            apply_edits(&mut data, edits);
+            serialize(formats, &data, location)
+        }
+    }
 }
 
 /// The bytes `source` is stored as at `location`, its scope's sources at
 /// `entries`: a layer with its paths rewritten to reach their entries, a
 /// package rebuilt around the layers the stage holds in it from `original`
 /// (its bytes as an entry of the enclosing package) or from its location, any
-/// other file as it is.
+/// other file as it is. What a rebuilt package leaves out is pushed onto
+/// `skipped`.
 fn source_bytes(
     graph: &pcp::LayerGraph,
     source: &Source<'_>,
     location: &str,
     entries: &[String],
     original: Option<Vec<u8>>,
+    skipped: &mut Vec<String>,
 ) -> Result<Vec<u8>> {
-    match &source.content {
-        Content::Layer { layer, uses } => {
-            let edits = visit_asset_paths(layer.data(), layer.identifier(), Visit::DISCOVER, |asset| {
-                Ok(rewrite(location, asset.path, uses, entries))
-            })?;
-            if edits.is_empty() {
-                serialize(graph, layer.data(), location)
-            } else {
-                let mut data = sdf::Data::from_abstract(layer.data())?;
-                apply_edits(&mut data, edits);
-                serialize(graph, &data, location)
-            }
-        }
+    let registry = graph.layer_registry();
+    let resolver = registry.resolver();
+    let job = match &source.content {
+        Content::Layer { layer, uses } => Job::Layer(StoredLayer::new(layer, uses)),
+        Content::Asset(resolved) => Job::Asset(resolved),
         Content::Package { resolved, inside } => {
             let bytes = match original {
                 Some(bytes) => bytes,
-                None => read_asset(graph, resolved)?,
+                None => read_asset(resolver, resolved)?,
             };
-            rebuild_package(graph, bytes, inside)
+            return rebuild_package(graph, resolved, bytes, inside, skipped);
         }
-        Content::Asset(resolved) => match original {
-            Some(bytes) => Ok(bytes),
-            None => read_asset(graph, resolved),
-        },
         Content::Tiles(_) => unreachable!("a set of tiles is stored as no entry"),
-    }
+    };
+    job.bytes(resolver, &registry.formats(), location, entries, original)
 }
 
-/// `bytes`, a package, as they are when the stage holds no layer inside it,
-/// otherwise rebuilt from its scope `inside`: each entry the stage holds a
-/// layer for re-serialized from memory, each nested package holding one
-/// rebuilt the same way, every other entry copied, and whatever those layers
-/// named outside the package added at its entry.
-fn rebuild_package(graph: &pcp::LayerGraph, bytes: Vec<u8>, inside: &Discovery<'_>) -> Result<Vec<u8>> {
+/// `bytes`, the package at `resolved`, as they are when the stage holds no
+/// layer inside it, otherwise rebuilt from its scope `inside`: each entry
+/// the stage holds a layer for re-serialized from memory, each nested
+/// package holding one rebuilt the same way, every other entry copied, and
+/// whatever those layers named outside the package added at its entry.
+///
+/// Only a usdz is rebuilt. A package of another format is stored as it was
+/// read while nothing inside it needs carrying, and fails the packaging
+/// otherwise: an edited layer inside it, or an asset outside it that a layer
+/// inside names.
+fn rebuild_package(
+    graph: &pcp::LayerGraph,
+    resolved: &ar::ResolvedPath,
+    bytes: Vec<u8>,
+    inside: &Discovery<'_>,
+    skipped: &mut Vec<String>,
+) -> Result<Vec<u8>> {
     if inside.sources.is_empty() {
         return Ok(bytes);
     }
+    let registry = graph.layer_registry();
+    let location = resolved.as_str();
+    let reader = registry.resolver().package(location);
+    if !reader.is_some_and(|reader| (reader as &dyn Any).is::<usdz::UsdzResolver>()) {
+        if !carries(registry.resolver(), inside) {
+            return Ok(bytes);
+        }
+        let extension = registry.resolver().extension(location);
+        let format = sdf::layer_registry::by_extension(&registry.formats(), &extension)
+            .map_or_else(|| tf::Token::from(&*extension), |format| format.format_id());
+        return Err(sdf::ExportError::NotWritable { format }.into());
+    }
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).map_err(usdz::ArchiveError::from)?;
-    let reserved = archive
+    let reserved: HashSet<String> = archive
         .file_names()
         .map(|name| name.map(Cow::into_owned))
         .collect::<Result<_, _>>()
         .map_err(usdz::ArchiveError::from)?;
-    let entries = assign_entries(inside, "", reserved);
+    let resolver = registry.resolver();
+    let entries = assign_entries(resolver, inside, "", reserved.clone());
+    let external = external_entries(resolver, inside, &entries, Some(location), &reserved, skipped);
     let existing: HashMap<&str, usize> = inside
         .sources
         .iter()
@@ -317,6 +615,9 @@ fn rebuild_package(graph: &pcp::LayerGraph, bytes: Vec<u8>, inside: &Discovery<'
         })
         .collect();
     let mut rebuilt = usdz::ArchiveWriter::new(Cursor::new(Vec::new()));
+    // TODO(rayon): each entry's bytes are produced independently of the
+    // others, as `write_entries` produces the root scope's on the pool; only
+    // the writes are in order.
     // Entries are copied in the order they are stored, so the entry stored
     // first, the package's root layer, stays first; the central directory
     // may list them in another order.
@@ -337,6 +638,7 @@ fn rebuild_package(graph: &pcp::LayerGraph, bytes: Vec<u8>, inside: &Discovery<'
                 &name,
                 &entries.by_source,
                 Some(contents),
+                skipped,
             )?,
             None => contents,
         };
@@ -344,13 +646,23 @@ fn rebuild_package(graph: &pcp::LayerGraph, bytes: Vec<u8>, inside: &Discovery<'
     }
     for (index, source) in inside.sources.iter().enumerate() {
         if matches!(source.placement, Placement::Named { .. } | Placement::Tile { .. }) && source.stored() {
-            let contents = source_bytes(graph, source, &entries.by_source[index], &entries.by_source, None)?;
+            let contents = source_bytes(
+                graph,
+                source,
+                &entries.by_source[index],
+                &entries.by_source,
+                None,
+                skipped,
+            )?;
             rebuilt.add_layer(&entries.by_source[index], &contents)?;
         }
     }
     for (index, entry) in &entries.again {
-        let contents = source_bytes(graph, &inside.sources[*index], entry, &entries.by_source, None)?;
+        let contents = source_bytes(graph, &inside.sources[*index], entry, &entries.by_source, None, skipped)?;
         rebuilt.add_layer(entry, &contents)?;
+    }
+    for (entry, bytes) in external {
+        rebuilt.add_layer(&entry, &bytes)?;
     }
     Ok(rebuilt.finish()?.into_inner())
 }
@@ -379,6 +691,58 @@ fn rewrite(location: &str, path: &str, uses: &HashMap<String, Use>, entries: &[S
     })
 }
 
+/// Whether a package with the scope `inside` needs something carried into
+/// it that its stored bytes lack: an edited layer, an asset outside it that
+/// a layer inside names, a path a layer inside names something by that
+/// stops reaching it once the package moves ([`moves_away`]), or any of
+/// these within a package nested in it.
+fn carries(resolver: &dyn ar::Resolver, inside: &Discovery<'_>) -> bool {
+    inside.sources.iter().any(|source| {
+        let Placement::Entry(entry) = &source.placement else {
+            return true;
+        };
+        match &source.content {
+            Content::Layer { layer, uses } => {
+                layer.is_dirty() || uses.keys().any(|path| moves_away(resolver, inside, entry, path))
+            }
+            Content::Package { inside, .. } => carries(resolver, inside),
+            Content::Asset(_) | Content::Tiles(_) => false,
+        }
+    })
+}
+
+/// Whether `path`, authored in the layer stored at `entry` of a package with
+/// the scope `inside`, stops reaching what it names once the package moves:
+/// an absolute path or a URI, or a package-relative one whose package the
+/// anchoring rules find beside the package file rather than inside it, as
+/// `x.bundle[tex.png]` names `x.bundle` from inside `x.bundle`. A package
+/// spelled from `.` (`./inner.usdz[tex.png]`), or named by an entry the
+/// package holds, stays inside it.
+// TODO: this re-derives an anchoring decision: the package's root layer's
+// directory, where anchoring also looks, is not consulted, so a path found
+// there refuses the package. The generalization is for `sdf::absolute_path_with`
+// to report which rule placed a path, in the package or beside it, and for
+// export to read that.
+fn moves_away(resolver: &dyn ar::Resolver, inside: &Discovery<'_>, entry: &str, path: &str) -> bool {
+    if !ar::is_relative_path(path) || resolver.is_uri(path) {
+        return true;
+    }
+    let Some((package, _)) = ar::split_authored_package(path) else {
+        return false;
+    };
+    if ar::is_file_relative_path(&package) {
+        return false;
+    }
+    let directory = entry.rsplit_once('/').map_or("", |(directory, _)| directory);
+    let held = |name: &str| {
+        inside
+            .sources
+            .iter()
+            .any(|source| matches!(&source.placement, Placement::Entry(stored) if stored == name))
+    };
+    !held(&ar::join_packaged_path(directory, &package)) && !held(&ar::join_packaged_path("", &package))
+}
+
 /// The entry a path authored relative to the layer at `location` (`./a.usda`,
 /// `../tex/t.png`) reaches, or `None` for any other path or one leading out
 /// of the package.
@@ -396,16 +760,16 @@ fn path_to(location: &str, entry: &str) -> String {
 }
 
 /// The bytes of the asset at `resolved`.
-fn read_asset(graph: &pcp::LayerGraph, resolved: &ar::ResolvedPath) -> Result<Vec<u8>> {
-    Ok(graph.layer_registry().open_asset(resolved)?.read_all()?)
+fn read_asset(resolver: &dyn ar::Resolver, resolved: &ar::ResolvedPath) -> Result<Vec<u8>> {
+    Ok(resolver.open_asset(resolved)?.read_all()?)
 }
 
-/// Serializes `data` in the format of the graph's registry that the
-/// extension of `location` names.
-fn serialize(graph: &pcp::LayerGraph, data: &dyn AbstractData, location: &str) -> Result<Vec<u8>> {
+/// Serializes `data` in the format among `formats` that the extension of
+/// `location` names.
+fn serialize(formats: &[&'static dyn sdf::FileFormat], data: &dyn AbstractData, location: &str) -> Result<Vec<u8>> {
     let mut bytes = Cursor::new(Vec::new());
-    let formats = graph.layer_registry().formats();
-    sdf::LayerRegistry::export_format(&formats, location)?.write(data, &mut bytes)?;
+    let format = sdf::LayerRegistry::export_format(formats, location, ar::extension(location))?;
+    format.write(data, &mut bytes, &sdf::FileFormatArgs::new())?;
     Ok(bytes.into_inner())
 }
 
@@ -416,10 +780,11 @@ mod tests {
     use std::fs;
 
     use crate::ar::Resolver;
+    use crate::sdf::layer_registry::tests::{BUNDLE, PLANTED, bundle};
+    use crate::sdf::usdz::ArchiveWriter;
     use crate::usd::stage::tests::attribute_value;
     use crate::usd_utils::all_dependencies;
     use crate::usd_utils::discover::tests::{open, write};
-    use crate::usdz::ArchiveWriter;
 
     /// The archive's entry names in order, and the text of its `.usda` entries.
     fn entries(path: &Path) -> (Vec<String>, HashMap<String, String>) {
@@ -442,7 +807,7 @@ mod tests {
     /// The entry names of the package at `packaged`, a path into one or more
     /// packages, and the text of its `.usda` entries.
     fn nested_entries(packaged: &str) -> (Vec<String>, HashMap<String, String>) {
-        let bytes = ar::DefaultResolver::new()
+        let bytes = crate::sdf::layer_registry::tests::dispatcher()
             .open_asset(&ar::ResolvedPath::new(packaged))
             .unwrap()
             .read_all()
@@ -503,6 +868,222 @@ def "T"
     asset tex = @./tex/t.png@
 }
 "#;
+
+    /// A file of a format the stage reads but cannot write, with no path to
+    /// rewrite, is packaged as it was read.
+    #[test]
+    fn read_only_layer_copied() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        write(
+            dir.path(),
+            "root.usda",
+            "#usda 1.0\ndef \"A\" {\n    asset look = @look.planted@\n}\n",
+        );
+        write(dir.path(), "look.planted", "Scene\n");
+        let root = dir.path().join("root.usda").to_string_lossy().into_owned();
+        let stage = Stage::builder().format(&PLANTED).open(&root)?;
+        let output = dir.path().join("out.usdz");
+        let skipped = create_usdz_package(&stage, &root, &output, None)?;
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (names, _) = entries(&output);
+        let look = names
+            .iter()
+            .find(|name| name.ends_with("look.planted"))
+            .expect("the look is packaged");
+        let packaged = usdz::Archive::open(&output)?.entry(look)?;
+        assert_eq!(&*packaged, b"Scene\n");
+        Ok(())
+    }
+
+    /// A package of a format other than usdz is stored as it was read while
+    /// nothing inside it needs carrying, and fails the package once a layer
+    /// inside it is edited.
+    #[test]
+    fn package_format_stored() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bytes = bundle(&[("root.usda", b"#usda 1.0\ndef \"A\" {}\n")]);
+        fs::write(dir.path().join("x.bundle"), &bytes)?;
+        write(
+            dir.path(),
+            "root.usda",
+            "#usda 1.0\ndef \"S\" (\n    references = @x.bundle@</A>\n)\n{\n}\n",
+        );
+        let root = dir.path().join("root.usda").to_string_lossy().into_owned();
+        let registry = sdf::LayerRegistry::default();
+        let stage = Stage::builder()
+            .registry(registry.clone())
+            .format(&BUNDLE)
+            .open(&root)?;
+        // Composing the reference loads the bundle's root layer into the stage.
+        assert!(stage.prim("/S")?.is_valid()?);
+        let stored = dir.path().join("stored.usdz");
+        create_usdz_package(&stage, &root, &stored, None)?;
+        let (names, _) = entries(&stored);
+        let entry = names
+            .iter()
+            .find(|name| name.ends_with("x.bundle"))
+            .expect("the bundle is packaged");
+        assert_eq!(&*usdz::Archive::open(&stored)?.entry(entry)?, bytes.as_slice());
+
+        let layer = registry
+            .find(dir.path().join("x.bundle").to_string_lossy(), None)?
+            .expect("the stage holds the bundle's root layer");
+        layer.edit(|edit| {
+            sdf::PrimSpec::new(edit.data_mut(), "/Edited", sdf::Specifier::Def, "")?;
+            Ok(())
+        })?;
+        assert!(create_usdz_package(&stage, &root, dir.path().join("edited.usdz"), None).is_err());
+        Ok(())
+    }
+
+    /// A layer inside a package of another format that names an entry of it
+    /// by an absolute path fails the package: the path stops reaching the
+    /// entry once the package moves, and the package cannot be rewritten.
+    #[test]
+    fn package_format_absolute_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("x.bundle");
+        let entry = format!("{}[tex.png]", path.display()).replace('\\', "/");
+        let layer = format!("#usda 1.0\ndef \"A\" {{\n    asset tex = @{entry}@\n}}\n");
+        fs::write(&path, bundle(&[("root.usda", layer.as_bytes()), ("tex.png", b"png")]))?;
+        write(
+            dir.path(),
+            "root.usda",
+            "#usda 1.0\ndef \"S\" (\n    references = @x.bundle@</A>\n)\n{\n}\n",
+        );
+        let root = dir.path().join("root.usda").to_string_lossy().into_owned();
+        let stage = Stage::builder().format(&BUNDLE).open(&root)?;
+        assert!(stage.prim("/S")?.is_valid()?);
+        assert!(create_usdz_package(&stage, &root, dir.path().join("out.usdz"), None).is_err());
+        Ok(())
+    }
+
+    /// A layer inside a package of another format that names an entry of it
+    /// through the package's own name (`x.bundle[tex.png]`) fails the package:
+    /// that path reaches the entry only beside the package's original file.
+    #[test]
+    fn package_format_named_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let layer = b"#usda 1.0\ndef \"A\" {\n    asset tex = @x.bundle[tex.png]@\n}\n";
+        fs::write(
+            dir.path().join("x.bundle"),
+            bundle(&[("root.usda", layer), ("tex.png", b"png")]),
+        )?;
+        write(
+            dir.path(),
+            "root.usda",
+            "#usda 1.0\ndef \"S\" (\n    references = @x.bundle@</A>\n)\n{\n}\n",
+        );
+        let root = dir.path().join("root.usda").to_string_lossy().into_owned();
+        let stage = Stage::builder().format(&BUNDLE).open(&root)?;
+        assert!(stage.prim("/S")?.is_valid()?);
+        assert!(create_usdz_package(&stage, &root, dir.path().join("out.usdz"), None).is_err());
+        Ok(())
+    }
+
+    /// A clean package of another format whose layers name a package nested
+    /// in it from `.` is stored whole: the path reaches its entry wherever
+    /// the package moves.
+    #[test]
+    fn package_format_nested_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let inner = usdz::tests::package(&[("tex.png", b"png")]);
+        let layer = b"#usda 1.0\ndef \"A\" {\n    asset tex = @./inner.usdz[tex.png]@\n}\n";
+        let bytes = bundle(&[("root.usda", layer), ("inner.usdz", &inner)]);
+        fs::write(dir.path().join("x.bundle"), &bytes)?;
+        write(
+            dir.path(),
+            "root.usda",
+            "#usda 1.0\ndef \"S\" (\n    references = @x.bundle@</A>\n)\n{\n}\n",
+        );
+        let root = dir.path().join("root.usda").to_string_lossy().into_owned();
+        let stage = Stage::builder().format(&BUNDLE).open(&root)?;
+        assert!(stage.prim("/S")?.is_valid()?);
+        let output = dir.path().join("out.usdz");
+        let skipped = create_usdz_package(&stage, &root, &output, None)?;
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (names, _) = entries(&output);
+        let entry = names
+            .iter()
+            .find(|name| name.ends_with("x.bundle"))
+            .expect("the bundle is packaged");
+        assert_eq!(&*usdz::Archive::open(&output)?.entry(entry)?, bytes.as_slice());
+        Ok(())
+    }
+
+    /// An edit in a usdz nested in a package of another format fails the
+    /// package too: the outer package cannot carry it.
+    #[test]
+    fn nested_package_edit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let inner = usdz::tests::package(&[("root.usda", b"#usda 1.0\ndef \"I\" {}\n")]);
+        let outer = bundle(&[
+            (
+                "root.usda",
+                b"#usda 1.0\ndef \"A\" (\n    references = @./inner.usdz@</I>\n)\n{\n}\n",
+            ),
+            ("inner.usdz", &inner),
+        ]);
+        fs::write(dir.path().join("x.bundle"), outer)?;
+        write(
+            dir.path(),
+            "root.usda",
+            "#usda 1.0\ndef \"S\" (\n    references = @x.bundle@</A>\n)\n{\n}\n",
+        );
+        let root = dir.path().join("root.usda").to_string_lossy().into_owned();
+        let stage = Stage::builder().format(&BUNDLE).open(&root)?;
+        assert!(stage.prim("/S")?.is_valid()?);
+        let dependencies = all_dependencies(&stage, &root)?;
+        let nested = dependencies
+            .layers
+            .iter()
+            .find(|layer| layer.contains("inner.usdz"))
+            .expect("the nested package's layer is held");
+        stage.layer(nested)?.expect("the stage holds it").edit(|edit| {
+            sdf::PrimSpec::new(edit.data_mut(), "/Edited", sdf::Specifier::Def, "")?;
+            Ok(())
+        })?;
+        assert!(create_usdz_package(&stage, &root, dir.path().join("out.usdz"), None).is_err());
+        Ok(())
+    }
+
+    /// A layer of a format that cannot write, edited in memory, fails the
+    /// package rather than having the edit dropped.
+    #[test]
+    fn read_only_edit_refused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        write(
+            dir.path(),
+            "root.usda",
+            "#usda 1.0\n(\n    subLayers = [@look.planted@]\n)\n",
+        );
+        write(dir.path(), "look.planted", "Look\n");
+        let root = dir.path().join("root.usda").to_string_lossy().into_owned();
+        let registry = sdf::LayerRegistry::default();
+        let stage = Stage::builder()
+            .registry(registry.clone())
+            .format(&PLANTED)
+            .open(&root)?;
+        let look = registry
+            .find(dir.path().join("look.planted").to_string_lossy(), None)?
+            .expect("the stage holds the look");
+        look.edit(|edit| {
+            sdf::PrimSpec::new(edit.data_mut(), "/Edited", sdf::Specifier::Def, "")?;
+            Ok(())
+        })?;
+        let output = dir.path().join("out.usdz");
+        assert!(create_usdz_package(&stage, &root, &output, None).is_err());
+        Ok(())
+    }
+
+    /// A moved entry ends in the extension its resolver reads.
+    #[test]
+    fn entry_keeps_extension() {
+        assert_eq!(with_extension("scene.usdz?rev=2".into(), "usdz"), "scene.usdz");
+        assert_eq!(with_extension("scene.USDZ".into(), "usdz"), "scene.USDZ");
+        assert_eq!(with_extension("scene".into(), "usdz"), "scene.usdz");
+        assert_eq!(with_extension("notes".into(), ""), "notes");
+    }
 
     /// The layout C++ gives the same scene, with two differences: the paths a
     /// layer in a subdirectory authors are made to reach their moved entries
@@ -1077,6 +1658,103 @@ def "T"
         Ok(())
     }
 
+    /// An edited layer at an entry whose name holds brackets is re-serialized
+    /// at that entry.
+    #[test]
+    fn bracket_entry_edit_kept() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut writer = ArchiveWriter::create(dir.path().join("pkg.usdz"))?;
+        writer.add_layer("first.usda", b"#usda 1.0\n")?;
+        writer.add_layer("mesh[1].usda", b"#usda 1.0\ndef \"R\" {\n    int probe = 1\n}\n")?;
+        writer.finish()?;
+        write(
+            dir.path(),
+            "root.usda",
+            "#usda 1.0\ndef \"A\" (\n    prepend references = @./pkg.usdz[mesh[1].usda]@</R>\n)\n{\n}\n",
+        );
+        let (root, stage) = open(dir.path(), "root.usda")?;
+        assert_eq!(attribute_value(&stage, "/A.probe"), Some(vt::Value::Int(1)));
+        let probe = sdf::path("/R.probe")?;
+        let dependencies = all_dependencies(&stage, &root)?;
+        let entry = dependencies
+            .layers
+            .iter()
+            .find(|layer| layer.ends_with("[mesh[1].usda]"));
+        stage.layer(entry.expect("the entry's layer"))?.unwrap().edit(|edit| {
+            edit.data_mut()
+                .set_field(&probe, sdf::FieldKey::Default.as_str(), vt::Value::Int(42));
+            Ok(())
+        })?;
+
+        let output = dir.path().join("out.usdz");
+        create_usdz_package(&stage, &root, &output, None)?;
+        let packaged = Stage::open(output.to_str().unwrap())?;
+        assert_eq!(attribute_value(&packaged, "/A.probe"), Some(vt::Value::Int(42)));
+        Ok(())
+    }
+
+    /// A file named by a `file` URI whose name would read as a
+    /// package-relative path is packaged under a name that does not.
+    #[test]
+    fn bracket_file_name_packaged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        write(dir.path(), "texture[1]", "PNG");
+        let texture = ar::file_uri(&dir.path().canonicalize()?.join("texture[1]")).unwrap();
+        write(
+            dir.path(),
+            "root.usda",
+            &format!("#usda 1.0\ndef \"A\" {{\n    asset tex = @{texture}@\n}}\n"),
+        );
+        let (root, stage) = open(dir.path(), "root.usda")?;
+        assert!(all_dependencies(&stage, &root)?.unresolved.is_empty());
+
+        let output = dir.path().join("out.usdz");
+        create_usdz_package(&stage, &root, &output, None)?;
+        assert_eq!(entries(&output).0, ["root.usda", "0/texture_1_"]);
+        let packaged = Stage::open(output.to_str().unwrap())?;
+        let dependencies = all_dependencies(&packaged, output.to_str().unwrap())?;
+        assert!(dependencies.unresolved.is_empty(), "{:?}", dependencies.unresolved);
+        assert_eq!(dependencies.assets.len(), 1, "{:?}", dependencies.assets);
+        Ok(())
+    }
+
+    /// A root layer and the files it names whose names hold brackets a
+    /// package path would read as its own are packaged under names that do
+    /// not, so the package reopens with every asset.
+    #[test]
+    fn unmatched_brackets_packaged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        write(dir.path(), "left[.png", "PNG");
+        write(dir.path(), "right].png", "PNG");
+        write(
+            dir.path(),
+            "scene[.usda",
+            "#usda 1.0
+def \"A\" {
+    asset l = @./left[.png@
+    asset r = @./right].png@
+}
+",
+        );
+        let (root, stage) = open(dir.path(), "scene[.usda")?;
+        assert!(all_dependencies(&stage, &root)?.unresolved.is_empty());
+
+        let output = dir.path().join("out.usdz");
+        create_usdz_package(&stage, &root, &output, None)?;
+        let names = entries(&output).0;
+        assert_eq!(names[0], "scene_.usda");
+        assert!(names.iter().all(|name| ar::is_entry_path(name)), "{names:?}");
+        let packaged = Stage::open(output.to_str().unwrap())?;
+        let dependencies = all_dependencies(&packaged, output.to_str().unwrap())?;
+        assert!(dependencies.unresolved.is_empty(), "{:?}", dependencies.unresolved);
+        assert_eq!(dependencies.assets.len(), 2, "{:?}", dependencies.assets);
+        assert!(matches!(
+            create_usdz_package(&stage, &root, &output, Some("a[.usda")),
+            Err(Error::Archive(error)) if matches!(*error, usdz::ArchiveError::InvalidEntryName { .. })
+        ));
+        Ok(())
+    }
+
     /// A rebuilt package keeps its entries in the order they are stored, so
     /// its root layer stays first though its central directory lists a
     /// texture first.
@@ -1183,6 +1861,56 @@ def "T"
             dependencies.assets
         );
         assert!(dependencies.unresolved.is_empty(), "{:?}", dependencies.unresolved);
+        Ok(())
+    }
+
+    /// The layers a stage holds inside a package are discovered in
+    /// identifier order, however many threads composed them: a serial
+    /// traversal opens the deeper prim's entry first and a parallel one opens
+    /// it last, and the files they name outside the package are numbered in
+    /// the order discovery finds them.
+    #[test]
+    fn nested_scope_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut writer = ArchiveWriter::create(dir.path().join("pkg.usdz"))?;
+        writer.add_layer("first.usda", b"#usda 1.0\ndef \"R\" {}\n")?;
+        for (entry, prim) in [("y.usda", "Y"), ("z.usda", "Z")] {
+            let texture = dir.path().join(prim).join("t.png");
+            write(dir.path(), &format!("{prim}/t.png"), "PNG");
+            let texture = texture.to_str().unwrap().replace('\\', "/");
+            writer.add_layer(
+                entry,
+                format!("#usda 1.0\ndef \"{prim}\" {{\n    asset tex = @{texture}@\n}}\n").as_bytes(),
+            )?;
+        }
+        writer.finish()?;
+        write(
+            dir.path(),
+            "root.usda",
+            "#usda 1.0\n\
+             def \"A\" {\n    def \"X\" (references = @./pkg.usdz[z.usda]@</Z>) {}\n}\n\
+             def \"B\" (references = @./pkg.usdz[y.usda]@</Y>) {}\n",
+        );
+        for threads in [1, 2, 8] {
+            let texts = crate::tf::par::tests::on_threads(threads, || {
+                let (root, stage) = open(dir.path(), "root.usda")?;
+                stage.traverse(crate::usd::PrimPredicate::DEFAULT, |_| {})?;
+                let output = dir.path().join(format!("out{threads}.usdz"));
+                create_usdz_package(&stage, &root, &output, None)?;
+                let nested = ar::join_package_relative_path(output.to_str().unwrap(), "pkg.usdz");
+                Ok(nested_entries(&nested).1)
+            })?;
+            assert!(
+                texts["y.usda"].contains("@0/t.png@"),
+                "{threads} threads: {}",
+                texts["y.usda"]
+            );
+            assert!(
+                texts["z.usda"].contains("@1/t.png@"),
+                "{threads} threads: {}",
+                texts["z.usda"]
+            );
+        }
         Ok(())
     }
 
@@ -1438,6 +2166,32 @@ def "T"
                     "{error}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// A UDIM path spelled as a `file` URI packages each of its tiles,
+    /// however the URI escapes the name: the tiles are matched against the
+    /// path as its identifier spells it.
+    #[test]
+    fn udim_file_uri_packaged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for number in [1001, 1002] {
+            write(dir.path(), &format!("tex/body.{number} color raw.png"), "PNG");
+        }
+        let base = ar::file_uri(&dir.path().join("tex").canonicalize()?).expect("the directory has a URI");
+        write(
+            dir.path(),
+            "root.usda",
+            &format!("#usda 1.0\ndef \"A\" {{\n    asset t = @{base}/body.<UDIM>%20%63olor raw.png@\n}}\n"),
+        );
+        let (root, stage) = open(dir.path(), "root.usda")?;
+        let output = dir.path().join("out.usdz");
+        create_usdz_package(&stage, &root, &output, None)?;
+        let (names, _) = entries(&output);
+        for number in [1001, 1002] {
+            let tile = format!("body.{number} color raw.png");
+            assert!(names.iter().any(|name| name.ends_with(&tile)), "{tile} in {names:?}");
         }
         Ok(())
     }

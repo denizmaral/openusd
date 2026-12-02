@@ -5,8 +5,9 @@
 //! three questions about the same walk. C++ models them as *resolvers* over one
 //! driver (`ProcessLayerAtDefault` / `ProcessLayerAtTime` / `ProcessClips`,
 //! driven by `UsdStage::_GetResolvedValueAtTimeImpl`); this module is the Rust
-//! form of that, with [`IndexCache::resolve_property`](super::IndexCache::resolve_property)
-//! as the driver and [`OpinionResolver`] as the resolver seam.
+//! form of that, with
+//! [`IndexCache::resolve_property`](super::IndexCache::resolve_property) as the
+//! driver and [`OpinionResolver`] as the resolver seam.
 //!
 //! One walk is what keeps the per-time read, the cached source, the sample
 //! times and the property stack answering from the same strength order.
@@ -15,7 +16,7 @@ use std::borrow::Cow;
 
 use strum::EnumTryAs;
 
-use crate::{sdf, vt};
+use crate::{sdf, ts, vt};
 
 use super::QueryError;
 use super::asset_resolve::{AssetMode, AssetSite};
@@ -72,6 +73,13 @@ impl ResolveMode {
     }
 }
 
+/// Evaluates an ordered sample map at stage time under its layer-to-stage
+/// offset. The policy returns `None` for a blocked sample. It can take
+/// ownership of a value when the read supplies an owned map.
+pub(crate) trait Interp {
+    fn evaluate(&self, samples: Cow<'_, [(f64, vt::Value)]>, time: f64, offset: sdf::LayerOffset) -> Option<vt::Value>;
+}
+
 /// Whether the walk continues to the next-weaker opinion — C++'s `bool` return
 /// from `ProcessLayerAtTime` / `ProcessLayerAtDefault` / `ProcessClips`, named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,10 +110,11 @@ impl Step {
 /// different things.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Withheld {
-    /// A `default` opinion authored `ValueBlock`. Withholds the value itself, so
-    /// resolution reverts to whatever comes after the authored tiers.
+    /// A `default` opinion authored `ValueBlock`. Withholds the value itself,
+    /// so resolution reverts to whatever comes after the authored tiers.
     DefaultBlock,
-    /// The whole `timeSamples` field is blocked. Withholds samples only: this
+    /// The whole `timeSamples` field is blocked. Withholds this site's
+    /// animation and every weaker site's, samples and splines both: this
     /// site's `default`, and every weaker one, can still answer.
     TimeSamplesFieldBlock,
 }
@@ -175,8 +184,8 @@ pub(crate) enum ValueState {
 /// authored opinion need not supply a value, a source can be selected and then
 /// withhold one, and an opinion the walk did not resolve from is authored all
 /// the same. Deriving any of them from another is what made
-/// [`ResolveInfo`](crate::usd::ResolveInfo)'s predicates disagree with the value
-/// read.
+/// [`ResolveInfo`](crate::usd::ResolveInfo)'s predicates disagree with the
+/// value read.
 #[derive(Debug, Default)]
 pub(crate) struct Resolution {
     /// Which kind of source answered, in `pcp` terms; `usd` maps it onto its
@@ -247,7 +256,32 @@ pub(crate) enum ResolveSourceKind {
     None,
     Default,
     TimeSamples,
+    Spline,
     ValueClips,
+}
+
+impl ResolveSourceKind {
+    /// Whether a source of this kind answers over time: a sample map, a
+    /// spline or a clip set.
+    pub(crate) fn varies(self) -> bool {
+        matches!(self, Self::TimeSamples | Self::Spline | Self::ValueClips)
+    }
+}
+
+/// The value a spline authored at a site reached through `offset` has at
+/// stage `time`, or `None` where it has none there: it holds no knots, or the
+/// time falls in a value block (C++
+/// `UsdStage_ResolveInfoAccess::_GetSplineValue`).
+///
+/// The spline is evaluated at the time mapped into its layer's, and answers
+/// at its own precision. A time-valued one answers a time code, mapped back
+/// out to the stage's time.
+pub(crate) fn spline_value_at(spline: &ts::Spline, offset: sdf::LayerOffset, time: f64) -> Option<vt::Value> {
+    let value = spline.eval(offset.inverse().apply(time))?;
+    Some(match spline.is_time_valued() {
+        true => vt::Value::TimeCode(sdf::TimeCode(offset.apply(value))),
+        false => spline.value_type().value(value),
+    })
 }
 
 /// Whether a `timeSamples` opinion supplies a value at any time at all.
@@ -266,14 +300,20 @@ pub(crate) fn is_block(value: &vt::Value) -> bool {
     matches!(value, vt::Value::ValueBlock | vt::Value::None)
 }
 
+/// [`is_block`] of any value of `kind`.
+pub(crate) fn is_block_kind(kind: vt::ValueKind) -> bool {
+    matches!(kind, vt::ValueKind::ValueBlock | vt::ValueKind::None)
+}
+
 /// An owned, alias-free record of the composition node an opinion came from
 /// (C++ `PcpNodeRef`'s identifying facts).
 ///
 /// [`NodeId`](super::NodeId) is a bare arena index with no generation counter:
 /// after an invalidation and recompose the same index silently names a
-/// different node. A [`ResolveInfo`](crate::usd::ResolveInfo) outlives the index
-/// it was resolved from — that is the point of caching one — so it carries the
-/// node's identifying facts by value rather than a handle that could alias.
+/// different node. A [`ResolveInfo`](crate::usd::ResolveInfo) outlives the
+/// index it was resolved from — that is the point of caching one — so it
+/// carries the node's identifying facts by value rather than a handle that
+/// could alias.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolveNode {
     arc: ArcType,
@@ -438,8 +478,8 @@ pub(crate) enum ClipAnswer {
 
 impl ClipAnswer {
     /// What the set contributed, in the walk's shared vocabulary — the one
-    /// place a clip answer is given its meaning, so a consumer decides only what
-    /// to keep, never what "blocked" is.
+    /// place a clip answer is given its meaning, so a consumer decides only
+    /// what to keep, never what "blocked" is.
     ///
     /// [`ValueState::Absent`] is the only state that leaves a weaker source a
     /// chance; the other two answer.
@@ -463,11 +503,7 @@ impl ClipAnswer {
 impl ClipProbe<'_> {
     /// What the set contributes at `time`, resolved exactly as the value read
     /// resolves it.
-    pub(crate) fn answer_at(
-        &mut self,
-        time: f64,
-        interp: &dyn Fn(&sdf::TimeSampleMap, f64) -> Option<vt::Value>,
-    ) -> Result<ClipAnswer, QueryError> {
+    pub(crate) fn answer_at(&mut self, time: f64, interp: &dyn Interp) -> Result<ClipAnswer, QueryError> {
         match self
             .cache
             .value_in_set(self.graph, self.diagnostics, self.set, &self.query, time, interp)?
@@ -520,7 +556,7 @@ impl ClipProbe<'_> {
 /// Every hook borrows what it is handed and returns a [`Step`]; nothing is
 /// cloned on the resolver's behalf, so a resolver that needs an owned copy
 /// clones it itself. That is what lets a per-time read borrow a sample map
-/// while the cached-source resolver clones it once.
+/// its layer lends.
 pub(crate) trait OpinionResolver {
     /// Fires for every visited site before any field is probed, whether or not
     /// the site authors a value. The property stack answers here; the value
@@ -536,6 +572,13 @@ pub(crate) trait OpinionResolver {
         Step::Continue
     }
 
+    /// The spline at this site, in the contributing layer's own time frame.
+    /// A site that holds a sample map answers from that, and its spline is
+    /// not offered. Never called in [`ResolveMode::Default`].
+    fn on_spline(&mut self, _spline: &ts::Spline, _site: &OpinionSite<'_>) -> Step {
+        Step::Continue
+    }
+
     /// A `default` opinion at this site, in the layer's own time frame. Owned
     /// where the backend decoded it for this read, so a resolver that keeps
     /// the value takes it rather than copying it.
@@ -543,16 +586,17 @@ pub(crate) trait OpinionResolver {
         Step::Continue
     }
 
-    /// A `timeSamples` opinion the walk will not resolve from, because
-    /// [`ResolveMode::Default`] answers from `default` alone. It is still an
-    /// authored opinion, which is all a resolver can learn about it here.
+    /// A `timeSamples` or `spline` opinion the walk will not resolve from,
+    /// because [`ResolveMode::Default`] answers from `default` alone. It is
+    /// still an authored opinion, which is all a resolver can learn about it
+    /// here.
     ///
     /// Only a resolver that says so through
     /// [`wants_unresolved_samples`](Self::wants_unresolved_samples) is told.
     fn on_unresolved_samples(&mut self, _site: &OpinionSite<'_>) {}
 
-    /// Whether a default-time walk still reads the `timeSamples` it will not
-    /// resolve from, to report them through
+    /// Whether a default-time walk still reads the `timeSamples` and the
+    /// `spline` it will not resolve from, to report them through
     /// [`on_unresolved_samples`](Self::on_unresolved_samples).
     ///
     /// Reading a field costs what the backend charges to decode it — a whole
@@ -561,6 +605,52 @@ pub(crate) trait OpinionResolver {
     /// introspection query that counts them opts in.
     fn wants_unresolved_samples(&self) -> bool {
         false
+    }
+
+    /// Whether the walk reads a site's `default` to offer it to
+    /// [`on_default`](Self::on_default), or a block of it to
+    /// [`on_withheld`](Self::on_withheld).
+    ///
+    /// A resolver that only records the sites it walks has no use for the
+    /// value, which a crate decodes whole, and opts out. The walk then neither
+    /// reads the field nor checks that it is there. It does not decode a
+    /// malformed `default`, so does not report one, and a `default` does not
+    /// count as the site's value opinion. Only a resolver whose
+    /// [`claims_sites`](Self::claims_sites) is `false` opts out.
+    fn reads_defaults(&self) -> bool {
+        true
+    }
+
+    /// Returns the stage time this resolver interpolates `timeSamples` at.
+    ///
+    /// With a time, the map the walk hands
+    /// [`on_time_samples`](Self::on_time_samples) holds the samples that
+    /// bracket it and may hold no others
+    /// ([`sdf::AbstractData::bracketing_samples`]), so such a resolver judges
+    /// the map only by interpolating it at that time. The default is `None`,
+    /// for a resolver that lists or keeps every sample; the walk then reads
+    /// the whole map.
+    fn sample_time(&self) -> Option<f64> {
+        None
+    }
+
+    /// Returns whether the kinds of a `timeSamples` map's samples may answer
+    /// this resolver at the next site, without the samples' values.
+    ///
+    /// The walk then reads the kinds of a map that holds samples and offers
+    /// them to [`on_sample_kinds`](Self::on_sample_kinds); any other field it
+    /// reads whole.
+    fn reads_sample_kinds(&self) -> bool {
+        false
+    }
+
+    /// Receives the kind of each sample of the `timeSamples` map at `site`,
+    /// in time order, and answers from them, or returns `None` to be handed
+    /// the map itself through [`on_time_samples`](Self::on_time_samples).
+    /// Called only while [`reads_sample_kinds`](Self::reads_sample_kinds) is
+    /// `true`, and never with no kinds.
+    fn on_sample_kinds(&mut self, _kinds: &[vt::ValueKind], _site: &OpinionSite<'_>) -> Option<Step> {
+        None
     }
 
     /// Whether the walk visits the layers that author no spec for the prim
@@ -575,9 +665,10 @@ pub(crate) trait OpinionResolver {
     /// An opinion that exists and withholds a value.
     ///
     /// The default is what withholding means to a value query: a blocked
-    /// `default` answers, so resolution reverts to whatever follows the authored
-    /// tiers, while a blocked `timeSamples` field withholds samples alone and
-    /// the walk goes on. A resolver collecting every contributor overrides it.
+    /// `default` answers, so resolution reverts to whatever follows the
+    /// authored tiers, while a blocked `timeSamples` field withholds samples
+    /// alone and the walk goes on. A resolver collecting every contributor
+    /// overrides it.
     fn on_withheld(&mut self, kind: Withheld, _site: &OpinionSite<'_>) -> Step {
         match kind {
             Withheld::DefaultBlock => Step::Stop,
@@ -605,5 +696,24 @@ pub(crate) trait OpinionResolver {
     /// [`Step::Continue`] walks on to the next set.
     fn on_clips(&mut self, _probe: &mut ClipProbe<'_>, _site: &OpinionSite<'_>) -> Result<Step, QueryError> {
         Ok(Step::Continue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl<F> Interp for F
+    where
+        F: Fn(Cow<'_, [(f64, vt::Value)]>, f64, sdf::LayerOffset) -> Option<vt::Value>,
+    {
+        fn evaluate(
+            &self,
+            samples: Cow<'_, [(f64, vt::Value)]>,
+            time: f64,
+            offset: sdf::LayerOffset,
+        ) -> Option<vt::Value> {
+            self(samples, time, offset)
+        }
     }
 }
