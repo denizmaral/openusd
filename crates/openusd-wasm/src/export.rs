@@ -105,23 +105,7 @@ pub fn build_usdc_scene(scene: &ExportScene) -> Result<Vec<u8>> {
 
     let mut out = Cursor::new(Vec::new());
     usdc::CrateWriter::write(&layer.data, &mut out).map_err(|e| anyhow!("{e}"))?;
-    let mut bytes = out.into_inner();
-    stamp_minimum_version(&mut bytes);
-    Ok(bytes)
-}
-
-/// Offset of the crate version (major, minor, patch) in the file header, after the `PXR-USDC` magic.
-const VERSION_OFFSET: usize = 8;
-
-/// Marks the file as crate version 0.8.0, the oldest that holds everything this exporter writes.
-///
-/// Upstream's writer stamps every file 0.12.0, while C++ `CrateFile` writes 0.8.0 and upgrades only for
-/// a time code (0.9.0), a path expression (0.10.0), relocates (0.11.0) or a spline (0.12.0). This
-/// exporter writes none of those, and the encodings of everything else are the same from 0.8.0 on, so
-/// the lower stamp only lets older USD releases open the file. Drop this once the upstream writer
-/// stamps the version its content needs.
-fn stamp_minimum_version(bytes: &mut [u8]) {
-    bytes[VERSION_OFFSET..VERSION_OFFSET + 3].copy_from_slice(&[0, 8, 0]);
+    Ok(out.into_inner())
 }
 
 #[derive(Default)]
@@ -710,17 +694,6 @@ mod tests {
         assert_eq!(m.diffuse_texture.as_deref(), Some("tex_0_diffuse.png"));
         assert_eq!(m.normal_texture.as_deref(), Some("tex_0_normal.png"));
         assert_eq!(m.texcoords.as_ref().map(Vec::len), Some(6));
-        Ok(())
-    }
-
-    /// Older USD releases refuse a crate version newer than theirs; C++ writes 0.8.0 for this content.
-    #[test]
-    fn exports_are_crate_version_0_8_0() -> Result<()> {
-        let bytes = build_usdc_scene(&scene(
-            vec![mesh("Tri", "Elements", TRIANGLE.to_vec(), vec![0, 1, 2])],
-            vec![],
-        ))?;
-        assert_eq!(bytes[VERSION_OFFSET..VERSION_OFFSET + 3], [0, 8, 0]);
         Ok(())
     }
 
