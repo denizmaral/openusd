@@ -27,7 +27,9 @@ use super::diagnostics::Diagnostics;
 use super::instancing::RetiredPrototype;
 use super::layer_graph::{GraphState, LayerRead, LayerView};
 use super::layer_stack::{LayerStackId, StackMarks};
-use super::prim_index::{CompositionContext, NodeRuns, PrimEntry, PrimIndex, TargetMemo, TargetMemoKey};
+use super::prim_index::{
+    CompositionContext, DependencyMask, NodeRuns, PrimEntry, PrimIndex, TargetMemo, TargetMemoKey,
+};
 use super::{CompositionDiagnostic, LayerId, QueryError};
 
 /// Per-prim composition index storage with dependency tracking. See the
@@ -933,6 +935,78 @@ impl IndexStore {
         dedup_owned(self.translated_sites(graph, layer_id, site_path, Ancestry::AtOrAbove))
     }
 
+    /// The composed paths a change at `(layer_id, site_path)` is reported at
+    /// beside the path itself (C++ `_AddAffectedStagePaths`, which asks
+    /// `PcpCache::FindSiteDependencies` with `recurseOnSite`).
+    ///
+    /// A dependent counts through a registration a direct dependency of it
+    /// made ([`Dependencies::sites_on`]), at the site's prim or above it,
+    /// which names the changed path in the dependent's namespace, or, for a
+    /// prim site, beneath it, which names the registered site there
+    /// ([`PrimIndex::project_dependency`]). A property site reaches no prim
+    /// beneath its own.
+    ///
+    /// This is the report's narrower question: a dependent reading the site
+    /// only through its ancestors is reached through them, so invalidation
+    /// keeps to [`graph_ancestor_lookup`](Self::graph_ancestor_lookup) and
+    /// [`Dependencies::subtree_lookup`].
+    pub(super) fn affected_paths(&self, graph: &GraphState, layer_id: LayerId, site_path: &Path) -> Vec<Path> {
+        let mut out = Vec::new();
+        self.dependencies()
+            .sites_on(graph, layer_id, site_path, |stack, site, deps, changed| {
+                for dep in deps {
+                    self.dependent_index(dep).project_dependency(
+                        stack,
+                        site,
+                        changed,
+                        DependencyMask::NonRoot,
+                        &mut out,
+                    );
+                }
+            });
+        dedup_owned(out)
+    }
+
+    /// The composed paths that depend on any site of `stack` (C++
+    /// `_AddAffectedStagePaths` for a layer stack, which asks
+    /// `PcpCache::FindSiteDependencies` at `/` of the stack with
+    /// `PcpDependencyTypeAnyNonVirtual`): each dependent's direct
+    /// registration, named in its namespace, and for the root stack `/`
+    /// itself, the root dependency.
+    ///
+    /// The root stack answers `/` alone, which covers every other path it
+    /// would name, without walking the stage's registrations.
+    pub(super) fn stack_affected_paths(&self, stack: LayerStackId) -> Vec<Path> {
+        if stack == LayerStackId::ROOT {
+            return vec![Path::abs_root()];
+        }
+        let mut out = Vec::new();
+        for (site, deps) in self.dependencies().stack_sites(stack) {
+            for dep in deps {
+                self.dependent_index(dep)
+                    .project_dependency(stack, site, site, DependencyMask::NonVirtual, &mut out);
+            }
+        }
+        dedup_owned(out)
+    }
+
+    /// The index cached at `dep`, a prim the dependency table names.
+    ///
+    /// A registration and its index are written and dropped together
+    /// (`insert` / `remove`).
+    ///
+    /// # Panics
+    ///
+    /// When `dep` has no cached index: a broken invariant that would leave a
+    /// read stale.
+    fn dependent_index(&self, dep: &Path) -> &PrimIndex {
+        &self
+            .entries
+            .get(dep)
+            .unwrap_or_else(|| panic!("dependency on {dep} has no cached index"))
+            .index
+    }
+
     /// The composed paths reached through a graph site *above* `site_path`,
     /// translated into each dependent's own namespace.
     ///
@@ -962,35 +1036,24 @@ impl IndexStore {
         // single node, and a fresh vector per pair would be the round's only
         // allocation that scales with the number of dependents.
         let mut nodes = Vec::new();
-        for (site, dep) in self.dependencies().ancestor_sites(graph, layer_id, site_path) {
-            if reach == Ancestry::StrictlyAbove && site == site_path {
-                continue;
-            }
-            // A registration and its index are written and dropped together
-            // (`insert` / `remove`), so a pair naming no entry is a broken
-            // invariant. Silently skipping it would turn that into a missed
-            // invalidation — a stale read — so it is loud instead.
-            let index = &self
-                .entries
-                .get(dep)
-                .unwrap_or_else(|| panic!("dependency on {dep} has no cached index"))
-                .index;
-            index.dependency_nodes_at(dep, layer_id, site, graph, &mut nodes);
-            out.extend(
-                nodes
-                    .iter()
-                    .filter_map(|&node| index.translate_dependency_path(node, site_path)),
-            );
-            // A culled node the index erased registered its site too, and
-            // translates through what it recorded.
-            out.extend(
-                index
-                    .culled_dependencies()
-                    .iter()
-                    .filter(|culled| culled.site == *site && graph.stack_contains(culled.layer_stack, layer_id))
-                    .filter_map(|culled| culled.translate(site_path)),
-            );
-        }
+        self.dependencies()
+            .ancestor_sites(graph, layer_id, site_path, |site, dep| {
+                if reach == Ancestry::StrictlyAbove && site == site_path {
+                    return;
+                }
+                let index = self.dependent_index(dep);
+                index.dependency_nodes_at(dep, layer_id, site, graph, &mut nodes);
+                out.extend(
+                    nodes
+                        .iter()
+                        .filter_map(|&node| index.translate_dependency_path(node, site_path)),
+                );
+                // A culled node the index erased registered its site too, and
+                // translates through what it recorded.
+                out.extend(index.translate_culled(site_path, |culled| {
+                    culled.site == *site && graph.stack_contains(culled.layer_stack, layer_id)
+                }));
+            });
         out
     }
 
@@ -1449,21 +1512,9 @@ impl IndexStore {
                 .any(|(_, item)| item.owners().any(|held| held == owner))
     }
 
-    /// Hands every unit of work `from` owns to `to`.
+    /// Hands every unit of work `from` owns to `to`: its evicted prims, its
+    /// retired prototypes and its walks.
     pub(super) fn reown(&mut self, from: Owner, to: Owner) {
-        self.reown_structural(from, to);
-        for (_, item) in self.walks.iter_mut() {
-            for walk in iter::once(&mut item.here).chain(item.below.as_mut()) {
-                if walk.owner == from {
-                    walk.owner = to;
-                }
-            }
-        }
-    }
-
-    /// Hands the structural work `from` owns to `to`: its evicted prims and
-    /// retired prototypes. Its walks stay its own.
-    pub(super) fn reown_structural(&mut self, from: Owner, to: Owner) {
         for (_, unsettled) in self.evicted.iter_mut() {
             if unsettled.owner == Some(from) {
                 unsettled.owner = Some(to);
@@ -1474,30 +1525,12 @@ impl IndexStore {
                 record.owner = Some(to);
             }
         }
-    }
-
-    /// Drops the walks `owner` queued: notification work, which composes
-    /// nothing the population depends on.
-    pub(super) fn discard_walks(&mut self, owner: Owner) {
-        let owned: Vec<Path> = self
-            .walks
-            .iter()
-            .filter(|(_, item)| item.owners().any(|held| held == owner))
-            .map(|(path, _)| path.clone())
-            .collect();
-        for path in owned {
-            let Some(mut item) = self.walks.remove(&path) else {
-                continue;
-            };
-            item.below = item.below.filter(|walk| walk.owner != owner);
-            if item.here.owner == owner {
-                // The descendants' walk takes the prim's step too.
-                let Some(below) = item.below else {
-                    continue;
-                };
-                item.here = below;
+        for (_, item) in self.walks.iter_mut() {
+            for walk in iter::once(&mut item.here).chain(item.below.as_mut()) {
+                if walk.owner == from {
+                    walk.owner = to;
+                }
             }
-            self.walks.insert(path, item);
         }
     }
 

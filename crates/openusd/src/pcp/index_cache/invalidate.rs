@@ -278,7 +278,7 @@ impl IndexCache {
         let retired = if rekeyed.is_empty() {
             Vec::new()
         } else {
-            self.invalidate_prototypes(&rekeyed, false)
+            self.invalidate_prototypes(&rekeyed)
         };
         // A prim beneath an instance has no index of its own, being an
         // instance proxy: where the rescan reached the prototype prim it
@@ -410,7 +410,7 @@ impl IndexCache {
         if victims.is_empty() {
             return victims;
         }
-        let retired = self.drop_retiring(&victims, false);
+        let retired = self.drop_retiring(&victims);
         victims.extend(retired);
         victims
     }
@@ -420,10 +420,9 @@ impl IndexCache {
     /// [`Changes::apply`](crate::pcp::change::Changes::apply) does. Returns
     /// what [`invalidate_prototypes`](Self::invalidate_prototypes) retired: the
     /// prototype roots, which no walk over `victims` could reach, and the
-    /// instances that shared them. `quiet` is passed to
-    /// [`invalidate_prototypes`](Self::invalidate_prototypes).
-    pub(in crate::pcp) fn drop_retiring(&mut self, victims: &[Path], quiet: bool) -> Vec<Path> {
-        let retired = self.invalidate_prototypes(victims, quiet);
+    /// instances that shared them.
+    pub(in crate::pcp) fn drop_retiring(&mut self, victims: &[Path]) -> Vec<Path> {
+        let retired = self.invalidate_prototypes(victims);
         self.drop_index_subtrees(victims);
         retired
     }
@@ -898,10 +897,9 @@ mod tests {
         Ok(())
     }
 
-    /// The reverse, and the case C++ reaches only through the placeholder arc
-    /// it grafts: with no default the arc grafts no node at all, so the
-    /// recorded consultation is the only trace that authoring the field must
-    /// recompose.
+    /// The reverse: with no default the arc lands on the placeholder, and the
+    /// recorded consultation recomposes the index once the field is
+    /// authored.
     #[test]
     fn absent_default_authored() -> Result<()> {
         let (mut graph, mut cache, target) = default_prim_stack("#usda 1.0\ndef \"Source\" { custom double y = 1 }\n");
@@ -1229,7 +1227,7 @@ mod tests {
         );
         assert_eq!(cache.prototypes().len(), 3, "one prototype per nesting level");
 
-        cache.invalidate_prototypes(&[sdf::path("/A")?], false);
+        cache.invalidate_prototypes(&[sdf::path("/A")?]);
         assert!(
             cache.prototypes().is_empty(),
             "every prototype in the chain drops: {:?}",
@@ -2219,7 +2217,7 @@ mod tests {
         let shared = cache.prototype_of(&graph.read_view(), &sdf::path("/B")?)?;
         assert_eq!(shared.as_ref(), Some(&root), "/A and /B share one prototype");
         compose(&graph, &mut cache, &[&format!("{root}/Part")])?;
-        let retired = cache.invalidate_prototypes(&[sdf::path("/A")?], false);
+        let retired = cache.invalidate_prototypes(&[sdf::path("/A")?]);
         assert_eq!(
             retired,
             [root.clone(), sdf::path("/A")?, sdf::path("/B")?],

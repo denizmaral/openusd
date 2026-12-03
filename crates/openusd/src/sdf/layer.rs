@@ -609,6 +609,16 @@ impl Layer {
         (!self.is_anonymous()).then(|| self.real_path())
     }
 
+    /// Whether the asset the layer was read from still has the modification
+    /// time the layer last read or saved it at, as `resolver` reports it (C++
+    /// `_ModificationTimesEqual`). A layer read from no asset, or from one
+    /// with no reported time, is not current.
+    pub(crate) fn is_current(&self, resolver: &dyn ar::Resolver) -> bool {
+        self.resolved_path().is_some_and(|resolved| {
+            asset_time(resolver, self.identifier(), &ar::ResolvedPath::new(resolved)).same(self.modified)
+        })
+    }
+
     /// The resolver the layer reads and saves through, once a registry or an
     /// open gave it one.
     pub(crate) fn resolver(&self) -> Option<&Arc<dyn ar::Resolver>> {
@@ -1524,9 +1534,11 @@ impl LayerEdit<'_> {
         self.layer.package_changed = true;
     }
 
-    /// Remove the spec at `path`. Removing a prim also erases its descendant specs
-    /// and drops the leaf name from the owning prim's child-name list. Returns
-    /// `Ok(true)` when a spec was present and removed.
+    /// Remove the spec at `path`, of any kind but the pseudo-root, with every
+    /// spec its children fields reach, and drop its entry from its owner's
+    /// children field (C++ `Sdf_ChildrenUtils::RemoveChild`). A spec beneath
+    /// it that no children field names stays, as in C++. Returns `Ok(true)`
+    /// when a spec was present and removed.
     pub fn remove_spec(&mut self, path: &Path) -> Result<bool, AuthoringError> {
         super::spec::remove_spec(self.data_mut(), path)
     }
@@ -1826,7 +1838,7 @@ pub(crate) fn edit_layers<E: From<sink::Error>>(
     for TargetLayer { layer, .. } in guard.targets.iter_mut() {
         // A change of a package the layer lies in leaves its content as it
         // was.
-        layer.unsaved |= !layer.changes.entries().is_empty();
+        layer.unsaved |= layer.changes.changes_content();
         layer.package_changed = false;
         layer.content_mut().data.commit();
         // A reload leaves the layer as its asset holds it, so saved.

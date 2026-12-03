@@ -103,6 +103,16 @@ bitflags! {
         const INERT = 1 << 0;
         /// Hidden from value resolution but retained for change tracking.
         const CULLED = 1 << 1;
+        /// Has an arc this prim's own indexing added on its way to the root
+        /// (C++ `HasTransitiveDirectDependency`), rather than only arcs its
+        /// graph was seeded with from its parent's.
+        const TRANSITIVE_DIRECT = 1 << 2;
+        /// A reference or payload arc to the pseudo-root of a layer stack
+        /// whose root layer names no usable `defaultPrim` (C++
+        /// `_EvalRefOrPayloadArcs`'s dependency placeholder): inert and
+        /// culled, and erased by the prim's index, which keeps the
+        /// dependency it records.
+        const DEFAULT_PLACEHOLDER = 1 << 3;
         /// Children are prohibited (e.g. an unloaded payload).
         const PROHIBITED_CHILDREN = 1 << 5;
         /// Added by implied inherit/specialize propagation.
@@ -126,6 +136,7 @@ bitflags! {
 /// describe the arc, and a prim's children share them with it ([`NodeData`]).
 const PER_PRIM: NodeFlags = NodeFlags::INERT
     .union(NodeFlags::CULLED)
+    .union(NodeFlags::TRANSITIVE_DIRECT)
     .union(NodeFlags::PROHIBITED_CHILDREN);
 
 /// A single node in the composition graph (C++ `PcpNodeRef`): a view of one
@@ -275,12 +286,26 @@ impl<'a> Node<'a> {
         self.site().flags.contains(NodeFlags::CULLED)
     }
 
+    /// Whether an arc this prim's own indexing added lies on this node's way
+    /// to the root (C++ `HasTransitiveDirectDependency`).
+    pub(crate) fn is_transitive_direct(self) -> bool {
+        self.site().flags.contains(NodeFlags::TRANSITIVE_DIRECT)
+    }
+
     /// True when this node carries a relocation source site (C++
     /// `PcpNodeRef::IsRestricted` relocate placeholder). It is inert for value
     /// resolution, but its source site must still be tracked as a dependency so
     /// an edit there recomposes the relocated prim.
     pub(crate) fn is_relocate_source(self) -> bool {
         self.data().flags.contains(NodeFlags::RELOCATE_SOURCE)
+    }
+
+    /// True when this node is an unresolved `defaultPrim` target
+    /// ([`DEFAULT_PLACEHOLDER`](NodeFlags::DEFAULT_PLACEHOLDER)). It is inert,
+    /// but its site is a dependency, so an edit in the target layer stack
+    /// reaches the prim.
+    pub(crate) fn is_default_placeholder(self) -> bool {
+        self.data().flags.contains(NodeFlags::DEFAULT_PLACEHOLDER)
     }
 
     /// Which of the two relocate shapes this node is, or `None` when it is not
@@ -613,9 +638,9 @@ pub(crate) struct NonSiteDeps {
     /// Layers whose `defaultPrim` a reference or payload consulted because the
     /// arc named no target prim.
     ///
-    /// Recorded whether or not a default was found: when there is none the arc
-    /// grafts no node at all, so this is the only trace that authoring the
-    /// field later must recompose this prim. Held as a layer id because that is
+    /// Recorded whether or not a default was found: an edit of the field must
+    /// recompose this prim and its namespace descendants, wherever the default
+    /// led. Held as a layer id because that is
     /// what the field is keyed by: the ancestral seed deepens every node path
     /// ([`append_child_name_to_all_sites`](PrimIndexGraph::append_child_name_to_all_sites)),
     /// which a site-shaped record would not survive.
@@ -780,7 +805,9 @@ impl PrimIndexGraph {
     /// The seed for the index of the child prim at `child_path`: this graph
     /// with every site deepened by the child's name
     /// ([`append_child_name_to_all_sites`](Self::append_child_name_to_all_sites)),
-    /// holding the same shared half.
+    /// holding the same shared half. No node of the seed is
+    /// [`TRANSITIVE_DIRECT`](NodeFlags::TRANSITIVE_DIRECT): the child reads
+    /// each through its parent (C++ `_ConvertNodeForChild`).
     pub(crate) fn seed_child(&self, child_path: &Path) -> Self {
         let mut uniform = true;
         let sites = match (child_path.parent(), child_path.name()) {
@@ -790,10 +817,22 @@ impl PrimIndexGraph {
                 .map(|site| {
                     let (path, deepened) = deepen(&site.path, &parent_path, child_path, child_name);
                     uniform &= deepened;
-                    NodeSite { path, ..*site }
+                    NodeSite {
+                        path,
+                        flags: site.flags - NodeFlags::TRANSITIVE_DIRECT,
+                        ..*site
+                    }
                 })
                 .collect(),
-            _ => self.sites.clone(),
+            _ => self
+                .sites
+                .iter()
+                .map(|site| NodeSite {
+                    path: site.path.clone(),
+                    flags: site.flags - NodeFlags::TRANSITIVE_DIRECT,
+                    ..*site
+                })
+                .collect(),
         };
         Self {
             shared: Arc::clone(&self.shared),
@@ -985,7 +1024,9 @@ impl PrimIndexGraph {
     /// arc-mapped) path. The namespace mappings are untouched — deepening does
     /// not change how paths translate across arcs, only the depth. Used to
     /// adapt a parent graph into the seed for its child's index. It writes
-    /// only the per-prim half, so the two graphs go on sharing the rest.
+    /// only the per-prim half, so the two graphs go on sharing the rest, and
+    /// clears [`TRANSITIVE_DIRECT`](NodeFlags::TRANSITIVE_DIRECT) as
+    /// [`seed_child`](Self::seed_child) does.
     ///
     /// The strength order stays current (C++ notes the same of
     /// `AppendChildNameToAllSites`), unless a node could not take the name or
@@ -993,16 +1034,14 @@ impl PrimIndexGraph {
     /// [`finalize_strength_order`](Self::finalize_strength_order) to sort
     /// afresh.
     pub(crate) fn append_child_name_to_all_sites(&mut self, child_path: &Path) {
-        let Some(parent_path) = child_path.parent() else {
-            return;
-        };
-        let Some(child_name) = child_path.name() else {
-            return;
-        };
+        let deepen_to = child_path.parent().zip(child_path.name());
         for site in &mut self.sites {
-            let (path, deepened) = deepen(&site.path, &parent_path, child_path, child_name);
-            site.path = path;
-            self.finalized &= deepened;
+            site.flags -= NodeFlags::TRANSITIVE_DIRECT;
+            if let Some((parent_path, child_name)) = &deepen_to {
+                let (path, deepened) = deepen(&site.path, parent_path, child_path, child_name);
+                site.path = path;
+                self.finalized &= deepened;
+            }
         }
     }
 
@@ -1561,13 +1600,18 @@ impl PrimIndexGraph {
     ///   instance key);
     /// - the parent of any node that stays: the indexer can compose a node
     ///   under a culled one, where C++ culls only whole subtrees.
+    ///
+    /// A [`DEFAULT_PLACEHOLDER`](NodeFlags::DEFAULT_PLACEHOLDER) is erased
+    /// wherever it sits and whatever specs its site holds: it composes
+    /// nothing, so only its dependency is kept.
     pub(crate) fn erasable(&self) -> Vec<bool> {
         let mut erasable: Vec<bool> = (0..self.len())
             .map(|i| {
                 let site = &self.sites[i];
+                let id = NodeId(i as u32);
                 site.flags.contains(NodeFlags::CULLED)
-                    && !site.has_specs
-                    && self.depth_below_introduction(NodeId(i as u32)) != 0
+                    && (self.node(id).is_default_placeholder()
+                        || (!site.has_specs && self.depth_below_introduction(id) != 0))
             })
             .collect();
         if !erasable.contains(&true) {

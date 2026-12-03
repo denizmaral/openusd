@@ -2120,9 +2120,9 @@ fn cold_resync_complete() -> Result<()> {
     Ok(())
 }
 
-/// `find_loadable` restores the population its temporary rules left: a
-/// prototype registered before it is the same root after it, a failure
-/// recorded under it is unchanged, and no notice names a prototype root.
+/// `find_loadable` leaves the population as it was: a prototype registered
+/// before it is the same root after it, a failure recorded under it is
+/// unchanged, and no notice names a prototype root.
 #[test]
 fn find_loadable_keeps_prototype() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -2486,8 +2486,7 @@ class "Lib"
 /// A root-layer `subLayers` edit resyncs `/`, and the prototypes stand
 /// beside it: the one the walk of the stage then composes, and the one the
 /// edit retired, as C++ `UsdStage::_RecomposePrims` names every prototype
-/// whose source lies under a recomposed path. A prototype root is a
-/// namespace of its own, which `/` does not stand for.
+/// whose source lies under a recomposed path.
 #[test]
 fn root_resync_names_prototypes() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -3417,19 +3416,165 @@ def "P" {
     Ok(())
 }
 
+/// An `expressionVariables` edit on a referenced stack names the prims whose
+/// own arcs read that stack, not their namespace descendants, nor a prim that
+/// reads it only through an arc of the stack itself (`/Ref/D` beneath
+/// `/Ref`); one on the root stack names `/` alone (C++ 26.08).
+#[test]
+fn root_and_external_vars_named() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("root.usda");
+    fs::write(
+        &root,
+        r#"#usda 1.0
+def "Ref" (
+    references = @t.usda@
+) {
+    def "Kid" (
+        references = </Local>
+    ) {}
+}
+def "Int" (
+    references = </Local>
+) {}
+def "Local" {
+    custom double l = 1
+}
+def "Other" {
+    custom double o = 1
+}
+"#,
+    )?;
+    fs::write(
+        dir.path().join("t.usda"),
+        r#"#usda 1.0
+(
+    defaultPrim = "P"
+    expressionVariables = { string NAME = "a" }
+)
+def "P" {
+    def "C" {
+        asset inputs:file = @`"./${NAME}.png"`@
+    }
+    def "D" (
+        references = </E>
+    ) {}
+}
+def "E" {}
+"#,
+    )?;
+    for leaf in ["t.usda", "root.usda"] {
+        let stage = Stage::open(root.to_str().unwrap())?;
+        for path in ["/Ref/C", "/Ref/D", "/Ref/Kid", "/Int", "/Other"] {
+            assert!(stage.prim(path)?.is_valid()?, "{path} composes");
+        }
+        let (notices, _sink) = capture_notices(&stage);
+        let id = identifier_by_leaf(&stage, leaf);
+        stage.layer(&id)?.expect("the layer is live").edit(|e| {
+            e.set_expression_variables(HashMap::from([(
+                "NAME".to_string(),
+                vt::Value::String("b".to_string()),
+            )]))
+        })?;
+        assert!(stage.prim("/Ref")?.is_valid()?);
+        let expected = match leaf {
+            "t.usda" => paths(&["/Ref"]),
+            _ => paths(&["/"]),
+        };
+        assert_eq!(notices.borrow().asset_paths_resynced, expected, "{leaf}");
+    }
+    Ok(())
+}
+
+/// A culled node is a virtual dependency, which an `expressionVariables` edit
+/// on its stack does not name: `/Mount` reads `leaf.usda` only through a
+/// culled node at `/P/Child` (C++ 26.08 names no asset path).
+#[test]
+fn culled_vars_not_named() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("root.usda");
+    fs::write(
+        &root,
+        "#usda 1.0\ndef \"Mount\" (\n    references = @mid.usda@</Parent/Child>\n) {}\n",
+    )?;
+    fs::write(
+        dir.path().join("mid.usda"),
+        "#usda 1.0\ndef \"Parent\" (\n    references = @leaf.usda@</P>\n) {\n    \
+         def \"Child\" {\n        custom double c = 1\n    }\n}\n",
+    )?;
+    fs::write(
+        dir.path().join("leaf.usda"),
+        "#usda 1.0\n(\n    expressionVariables = { string NAME = \"a\" }\n)\n\
+         def \"P\" {\n    custom double p = 1\n}\n",
+    )?;
+    let stage = Stage::open(root.to_str().unwrap())?;
+    assert_eq!(stage.attribute("/Mount.c")?.get::<f64>()?, Some(1.0));
+    let (notices, _sink) = capture_notices(&stage);
+    let leaf = identifier_by_leaf(&stage, "leaf.usda");
+    stage.layer(&leaf)?.expect("the layer is live").edit(|e| {
+        e.set_expression_variables(HashMap::from([(
+            "NAME".to_string(),
+            vt::Value::String("b".to_string()),
+        )]))
+    })?;
+    assert!(stage.prim("/Mount")?.is_valid()?);
+    let notices = notices.borrow();
+    assert!(notices.asset_paths_resynced.is_empty(), "{notices:?}");
+    Ok(())
+}
+
+/// An index a spec rebuilds still names what it reads: an `over` filling in
+/// the culled `/Q` drops `/Ref` for rebuild, which composes it again before
+/// the edit returns, with its registrations, so a variable edit on `t.usda`
+/// then names `/Ref` (C++ 26.08).
+#[test]
+fn vars_after_rebuild_named() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("root.usda");
+    fs::write(&root, "#usda 1.0\ndef \"Ref\" (\n    references = @t.usda@</P>\n) {}\n")?;
+    fs::write(
+        dir.path().join("t.usda"),
+        "#usda 1.0\n(\n    expressionVariables = { string NAME = \"a\" }\n)\n\
+         def \"P\" (\n    references = </Q>\n) {\n    def \"C\" {\n        custom double c = 1\n    }\n}\n",
+    )?;
+    let stage = Stage::open(root.to_str().unwrap())?;
+    assert_eq!(stage.attribute("/Ref/C.c")?.get::<f64>()?, Some(1.0));
+    let (notices, _sink) = capture_notices(&stage);
+    let target = identifier_by_leaf(&stage, "t.usda");
+    let before = stage.index_revision(&sdf::path("/Ref")?);
+    stage.layer(&target)?.expect("the layer is live").edit(|e| {
+        sdf::PrimSpec::new(e.data_mut(), "/Q", sdf::Specifier::Over, "")?;
+        Ok(())
+    })?;
+    let after = stage.index_revision(&sdf::path("/Ref")?);
+    assert!(
+        after.is_some() && after != before,
+        "the spec rebuilds /Ref before the edit returns: {before:?} -> {after:?}"
+    );
+    stage.layer(&target)?.expect("the layer is live").edit(|e| {
+        e.set_expression_variables(HashMap::from([(
+            "NAME".to_string(),
+            vt::Value::String("b".to_string()),
+        )]))
+    })?;
+    assert_eq!(notices.borrow().asset_paths_resynced, paths(&["/Ref"]));
+    Ok(())
+}
+
 /// Instancing: two instances sharing a prototype are named at their own
 /// roots. The shared `/__Prototype_N` root is not named: C++ remaps only the
 /// paths strictly beneath an instance into its prototype, and the root holds
-/// no asset value of its own. A prototype no proxy query has materialized is
-/// absent: it has produced no asset value to re-read.
+/// no asset value of its own. Only prims with an arc of their own into the
+/// edited stacks are named, so `/__Prototype_1/Inner` is not. A prototype no
+/// proxy query has materialized is absent: it has produced no asset value to
+/// re-read.
 ///
 /// C++ 26.08 names `/A`, `/B`, `/__Prototype_1/Nested` and `/__Prototype_2`
-/// for this edit.
-// TODO: C++ names only the prims with an arc of their own
-// (`FindSiteDependencies` with `recurseOnIndex` off), which leaves out
-// `/__Prototype_1/Inner`, and names each prototype an index beneath an
-// instance serves (`GetPrimsInPrototypesUsingPrimIndexPath`), which adds the
-// nested `/__Prototype_2`.
+/// for this edit, and `/` alone for the same edit on the root layer: `/`
+/// covers every prototype path once they are remapped (stage.cpp:4844).
+// TODO: C++ also names each prototype an index beneath an instance serves
+// (`GetPrimsInPrototypesUsingPrimIndexPath`), which adds the nested
+// `/__Prototype_2`.
 #[test]
 fn instance_vars_notify_prototype() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -3475,10 +3620,10 @@ def "Q" {
 "#,
     )?;
 
-    // Set `NAME` on `t.usda`, whose stack both instances compose against.
-    let edit_target_vars = |stage: &Stage| -> Result<()> {
-        let target_id = identifier_by_leaf(stage, "t.usda");
-        stage.layer(&target_id)?.expect("target layer is live").edit(|e| {
+    // Set `NAME` on `leaf`'s layer.
+    let edit_vars = |stage: &Stage, leaf: &str| -> Result<()> {
+        let id = identifier_by_leaf(stage, leaf);
+        stage.layer(&id)?.expect("the layer is live").edit(|e| {
             e.set_expression_variables(HashMap::from([(
                 "NAME".to_string(),
                 vt::Value::String("b".to_string()),
@@ -3494,17 +3639,55 @@ def "Q" {
     assert_eq!(stage.attribute("/B/Inner.y")?.get::<f64>()?, Some(2.0));
     assert_eq!(stage.attribute("/A/Nested.z")?.get::<f64>()?, Some(3.0));
 
+    // Set `NAME` on `t.usda`, whose stack both instances compose against.
     let (notices, _sink) = capture_notices(&stage);
-    edit_target_vars(&stage)?;
+    edit_vars(&stage, "t.usda")?;
     // Reading drains the pending edit, delivering the composed change notice.
     assert!(stage.prim("/A")?.is_valid()?);
     assert_eq!(
         notices.borrow().asset_paths_resynced,
-        paths(&["/A", "/B", "/__Prototype_1/Inner", "/__Prototype_1/Nested"]),
+        paths(&["/A", "/B", "/__Prototype_1/Nested"]),
         "both instance roots compose against the edited stack, and their shared \
-         prototype's root is named at them; `/__Prototype_1/Inner` in place of \
-         `/__Prototype_2` is the divergence the TODO above names"
+         prototype's root is named at them; the missing `/__Prototype_2` is the \
+         divergence the TODO above names"
     );
+
+    // The root stack's variables reach every prim, so `/` alone is named, the
+    // prototypes' paths included.
+    let warm = Stage::open(root.to_str().unwrap())?;
+    assert_eq!(warm.attribute("/A/Inner.y")?.get::<f64>()?, Some(2.0));
+    assert_eq!(warm.attribute("/A/Nested.z")?.get::<f64>()?, Some(3.0));
+    let (root_notices, _sink) = capture_notices(&warm);
+    edit_vars(&warm, "root.usda")?;
+    assert!(warm.prim("/A")?.is_valid()?);
+    assert_eq!(root_notices.borrow().asset_paths_resynced, paths(&["/"]));
+
+    // Batched with a `fallbackPrimTypes` edit that resyncs `/`, the variable
+    // edit names no asset path: the resync covers each, prototypes included
+    // (C++ 26.08 resyncs `/` and names none).
+    let batched = Stage::open(root.to_str().unwrap())?;
+    assert_eq!(batched.attribute("/A/Inner.y")?.get::<f64>()?, Some(2.0));
+    assert_eq!(batched.attribute("/A/Nested.z")?.get::<f64>()?, Some(3.0));
+    let (batch_notices, _sink) = capture_notices(&batched);
+    let root_id = batched.root_layer().identifier().to_owned();
+    let target_id = identifier_by_leaf(&batched, "t.usda");
+    batched.batch_edit(&[&root_id, &target_id], |edits| {
+        let fallbacks = vt::Dictionary::from([("Light".to_string(), vt::Value::token_vec(["Scope"]))]);
+        edits[0]
+            .pseudo_root_mut()?
+            .set("fallbackPrimTypes", vt::Value::Dictionary(fallbacks));
+        edits[1].set_expression_variables(HashMap::from([(
+            "NAME".to_string(),
+            vt::Value::String("b".to_string()),
+        )]))?;
+        Ok(())
+    })?;
+    assert!(batched.prim("/A")?.is_valid()?);
+    {
+        let notices = batch_notices.borrow();
+        assert_eq!(notices.resynced, paths(&["/"]));
+        assert!(notices.asset_paths_resynced.is_empty(), "{notices:?}");
+    }
 
     // A stage where no proxy was ever queried materializes no prototype, so the
     // channel names only the instance roots that have composed.
@@ -3512,7 +3695,7 @@ def "Q" {
     assert!(cold.prim("/A")?.is_valid()?);
     assert!(cold.prim("/B")?.is_valid()?);
     let (cold_notices, _sink) = capture_notices(&cold);
-    edit_target_vars(&cold)?;
+    edit_vars(&cold, "t.usda")?;
     assert!(cold.prim("/A")?.is_valid()?);
     assert_eq!(cold_notices.borrow().asset_paths_resynced, paths(&["/A", "/B"]));
     Ok(())
@@ -6135,10 +6318,10 @@ fn write_nested_payload_scene(dir: &std::path::Path) -> Result<std::path::PathBu
     Ok(root)
 }
 
-/// `find_loadable` discovers every payload-carrying prim under `root`, even
-/// one nested behind another payload it must transiently load to see past,
-/// and restores the stage's original (unloaded) state afterward. `load_set`
-/// then reports only what the live rules actually include.
+/// `find_loadable` lists the payload-carrying prims the stage composes under
+/// `root`: a payload nested behind an unloaded one is found once that one
+/// loads, and the rules stay as they were. `load_set` reports only what the
+/// rules include.
 #[test]
 fn nested_payload_find_loadable_and_load_set() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -6147,19 +6330,135 @@ fn nested_payload_find_loadable_and_load_set() -> Result<()> {
         .load(InitialLoadSet::LoadNone)
         .open(root.to_str().unwrap())?;
 
-    assert_eq!(
-        stage.find_loadable("/World")?,
-        vec![sdf::path("/World/A")?, sdf::path("/World/A/Deep")?]
-    );
+    assert_eq!(stage.find_loadable("/World")?, vec![sdf::path("/World/A")?]);
     assert!(stage.load_set()?.is_empty(), "load rules still say LoadNone");
-    // The transient discovery swap must not leave the rules changed.
     assert!(!stage.prim("/World/A")?.is_loaded()?);
 
     stage.load("/World/A", LoadPolicy::WithDescendants).unwrap();
+    let both = vec![sdf::path("/World/A")?, sdf::path("/World/A/Deep")?];
+    assert_eq!(stage.find_loadable("/World")?, both);
+    assert_eq!(stage.load_set()?, both);
+    Ok(())
+}
+
+/// `find_loadable` answers as C++ 26.08 `UsdStage::FindLoadable` does: over
+/// the prims composed, instance proxies included, leaving out inactive
+/// prims and a root that is no prim, with nothing loaded and with
+/// everything loaded.
+#[test]
+fn find_loadable_cpp_parity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_nested_payload_scene(dir.path())?;
+    let root = dir.path().join("root.usda");
+    fs::write(
+        &root,
+        "#usda 1.0\n\
+         def \"World\" {\n    def \"A\" (payload = @a.usda@) {}\n    def \"Off\" (\n        active = false\n        payload = @a.usda@\n    ) {}\n}\n\
+         def \"Q\" {\n    def \"P\" (payload = @a.usda@) {}\n}\n\
+         def \"I1\" (\n    instanceable = true\n    references = </Q>\n) {}\n\
+         def \"I2\" (\n    instanceable = true\n    references = </Q>\n) {}\n",
+    )?;
+    let none = Stage::builder()
+        .load(InitialLoadSet::LoadNone)
+        .open(root.to_str().unwrap())?;
+    assert_eq!(none.find_loadable("/")?, paths(&["/I1/P", "/I2/P", "/Q/P", "/World/A"]));
+    assert_eq!(none.find_loadable("/World")?, paths(&["/World/A"]));
+    assert_eq!(none.find_loadable("/Missing")?, []);
+    assert_eq!(none.find_loadable("/World/Off")?, []);
+    assert_eq!(none.find_loadable("/I1")?, paths(&["/I1/P"]));
+    let all = Stage::open(root.to_str().unwrap())?;
     assert_eq!(
-        stage.load_set()?,
-        vec![sdf::path("/World/A")?, sdf::path("/World/A/Deep")?]
+        all.find_loadable("/")?,
+        paths(&[
+            "/I1/P",
+            "/I1/P/Deep",
+            "/I2/P",
+            "/I2/P/Deep",
+            "/Q/P",
+            "/Q/P/Deep",
+            "/World/A",
+            "/World/A/Deep",
+        ])
     );
+    assert_eq!(all.find_loadable("/I1")?, paths(&["/I1/P", "/I1/P/Deep"]));
+    assert_eq!(all.find_loadable("/I1/P")?, paths(&["/I1/P", "/I1/P/Deep"]));
+    assert_eq!(all.find_loadable("/I1/P.x")?, []);
+    let prototype = all.prim("/I1")?.prototype()?.expect("/I1 is an instance");
+    assert_eq!(
+        all.find_loadable(prototype.clone())?,
+        [prototype.append_child("P")?, prototype.append_path("P/Deep")?]
+    );
+    Ok(())
+}
+
+/// A prim whose payload a reference brings in, though its own `payload`
+/// field is empty, is loadable, as in C++ 26.08: its index composes the
+/// arc. A path through a variant
+/// selection names no prim on the stage.
+#[test]
+fn find_loadable_referenced_payload() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_nested_payload_scene(dir.path())?;
+    let root = dir.path().join("root.usda");
+    fs::write(
+        &root,
+        "#usda 1.0\n\
+         def \"B\" (payload = @a.usda@) {}\n\
+         def \"R\" (\n    payload = None\n    references = </B>\n) {}\n\
+         def \"M\" (\n    variants = {\n        string v = \"x\"\n    }\n    prepend variantSets = \"v\"\n)\n{\n    variantSet \"v\" = {\n        \"x\" {\n            def \"Child\" (payload = @a.usda@) {}\n        }\n    }\n}\n",
+    )?;
+    let none = Stage::builder()
+        .load(InitialLoadSet::LoadNone)
+        .open(root.to_str().unwrap())?;
+    assert_eq!(none.find_loadable("/")?, paths(&["/B", "/M/Child", "/R"]));
+    assert_eq!(none.find_loadable("/M{v=x}Child")?, []);
+    let all = Stage::open(root.to_str().unwrap())?;
+    assert_eq!(
+        all.find_loadable("/")?,
+        paths(&["/B", "/B/Deep", "/M/Child", "/M/Child/Deep", "/R", "/R/Deep",])
+    );
+    assert_eq!(all.find_loadable("/M{v=x}Child")?, []);
+    Ok(())
+}
+
+/// `load_set` names a payload that instances share once, by a stage path,
+/// though the instance holding it is nested in another prototype: C++ 26.08
+/// names it at one instance's proxy path.
+#[test]
+fn load_set_nested_instances() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_nested_payload_scene(dir.path())?;
+    fs::write(
+        dir.path().join("lib.usda"),
+        "#usda 1.0\ndef \"Q\" {\n    def \"P\" (payload = @deep.usda@) {}\n}\ndef \"Outer\" {\n    def \"N\" (\n        instanceable = true\n        references = </Q>\n    ) {}\n}\n",
+    )?;
+    let root = dir.path().join("root.usda");
+    fs::write(
+        &root,
+        "#usda 1.0\ndef \"I1\" (\n    instanceable = true\n    references = @lib.usda@</Outer>\n) {}\ndef \"I2\" (\n    instanceable = true\n    references = @lib.usda@</Outer>\n) {}\n",
+    )?;
+    let stage = Stage::open(root.to_str().unwrap())?;
+    assert_eq!(stage.find_loadable("/")?, paths(&["/I1/N/P", "/I2/N/P"]));
+    let loaded = stage.load_set()?;
+    assert!(
+        loaded == paths(&["/I1/N/P"]) || loaded == paths(&["/I2/N/P"]),
+        "{loaded:?}"
+    );
+    Ok(())
+}
+
+/// A crate file from before payload list ops stores `payload = None` as one
+/// payload with no asset path, which composes no payload arc: the prim stays
+/// loaded and is not loadable, as C++ 26.08 reads the C++
+/// `testUsdCratePayloadConversionFromVersion07` asset.
+#[test]
+fn legacy_crate_payload_none() -> Result<()> {
+    let stage = Stage::builder()
+        .load(InitialLoadSet::LoadNone)
+        .open("fixtures/crate07_single_payload.usdc")?;
+    assert_eq!(stage.find_loadable("/")?, paths(&["/PayloadRef1", "/PayloadRef2"]));
+    assert!(stage.prim("/PayloadRefNone")?.is_loaded()?);
+    assert!(!stage.prim("/PayloadRef1")?.is_loaded()?);
     Ok(())
 }
 
@@ -10330,32 +10629,33 @@ fn timed_read_crate_parity() -> Result<()> {
     Ok(())
 }
 
-/// A change of interpolation mode resyncs the absolute root, as C++
-/// `UsdStage::SetInterpolationType` does, and beside it each prototype root
-/// sinks were told of, a namespace of its own; one no read composed yet is
-/// not composed for it. Setting the current mode tells sinks nothing.
+/// A change of interpolation mode resyncs the absolute root alone, as C++
+/// `UsdStage::SetInterpolationType` does, though sinks were told of a
+/// prototype. Setting the current mode tells sinks nothing.
 #[test]
 fn interpolation_resyncs_root() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let stage = open_text(
         &dir,
-        "#usda 1.0\ndef \"A\" {\n    def \"C\" {}\n}\ndef \"B\" {\n    def \"C\" {}\n}\n\
-         def \"I\" (\n    instanceable = true\n    references = </A>\n) {}\n\
-         def \"J\" (\n    instanceable = true\n    references = </B>\n) {}\n",
+        "#usda 1.0\ndef \"A\" {\n    def \"C\" {}\n}\n\
+         def \"I\" (\n    instanceable = true\n    references = </A>\n) {}\n",
     )?;
-    let heard: Heard = Rc::new(RefCell::new(Vec::new()));
-    let (commits, recomposed) = (Rc::clone(&heard), Rc::clone(&heard));
-    let _sink = stage.add_sink(RecordingSink {
-        objects: Some(Box::new(move |_, change| {
-            commits.borrow_mut().push(("commit", change.resynced.to_vec()));
-        })),
-        recomposed: Some(Box::new(move |_, resynced| {
-            recomposed.borrow_mut().push(("recomposed", resynced.subtrees.clone()));
-        })),
-        ..Default::default()
-    })?;
+    /// The cause and the resyncs of a composed report.
+    type Told = (usd::Cause, Vec<sdf::Path>);
+    /// Records each composed report.
+    struct Causes(Rc<RefCell<Vec<Told>>>);
+    impl StageSink for Causes {
+        fn objects_changed(&self, _: &Stage, change: &ObjectsChanged<'_>) {
+            self.0
+                .borrow_mut()
+                .push((change.cause.clone(), change.resynced.to_vec()));
+        }
+    }
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    let _sink = stage.add_sink(Causes(Rc::clone(&heard)))?;
 
     let prototype = stage.prim("/I")?.prototype()?.expect("an instance");
+    assert!(stage.prim(&prototype)?.is_prototype()?, "{prototype}");
     stage.flush()?;
     heard.borrow_mut().clear();
 
@@ -10365,7 +10665,7 @@ fn interpolation_resyncs_root() -> Result<()> {
     stage.set_interpolation(usd::InterpolationType::Held);
     assert_eq!(
         *heard.borrow(),
-        [("recomposed", vec![sdf::Path::abs_root(), prototype])]
+        [(usd::Cause::Interpolation, vec![sdf::Path::abs_root()])]
     );
     assert_eq!(stage.interpolation(), usd::InterpolationType::Held);
 
@@ -10375,7 +10675,7 @@ fn interpolation_resyncs_root() -> Result<()> {
 }
 
 /// A prototype a read discovered and no delivery told yet is named
-/// discovered ahead of the interpolation change that names it.
+/// discovered ahead of the interpolation change.
 #[test]
 fn interpolation_after_discovery() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -10401,15 +10701,15 @@ fn interpolation_after_discovery() -> Result<()> {
     assert_eq!(
         *heard.borrow(),
         [
-            ("discovered", vec![prototype.clone()]),
-            ("recomposed", vec![sdf::Path::abs_root(), prototype]),
+            ("discovered", vec![prototype]),
+            ("recomposed", vec![sdf::Path::abs_root()]),
         ]
     );
     Ok(())
 }
 
-/// A prototype the settling of an edit mints is named by the edit's notice
-/// and by an interpolation change drained with it, which the root layer's
+/// A prototype the settling of an edit mints is named by the edit's notice,
+/// ahead of an interpolation change drained with it, which the root layer's
 /// own sink makes before the stage hears the edit.
 #[test]
 fn interpolation_after_mint() -> Result<()> {
@@ -10439,8 +10739,8 @@ fn interpolation_after_mint() -> Result<()> {
         notices.deliveries,
         [
             ("after_commit", Vec::new()),
-            ("objects", vec![sdf::path("/W/B")?, prototype.clone()]),
-            ("recomposed", vec![sdf::Path::abs_root(), prototype]),
+            ("objects", vec![sdf::path("/W/B")?, prototype]),
+            ("recomposed", vec![sdf::Path::abs_root()]),
         ]
     );
     Ok(())

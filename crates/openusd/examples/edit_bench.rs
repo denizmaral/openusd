@@ -17,8 +17,12 @@
 //!   count it ends with shows whether retracted clips are released.
 //! - `reclaim` unloads and loads one payload among `n` loaded ones, each
 //!   with a layer of its own.
+//! - `loadable` asks for every loadable prim and the load set of a stage of
+//!   payloads that each nest one, with nothing loaded and everything loaded.
 //! - `define` defines 10,000 prims in one edit of the root layer
 //!   ([`Stage::edit_layer`]), reads each, then removes them in another.
+//! - `prune` removes the attribute of each of 10,000 prims in one edit of the
+//!   root layer.
 //!
 //! The change-notice scenarios time one authoring call each and print, apart,
 //! the time the call spent queueing its edit (`plan`), committing and
@@ -43,8 +47,18 @@
 //!   generations deep.
 //! - `instanced` resyncs `/` (a `fallbackPrimTypes` edit) on a scene of
 //!   2,000 instances.
-//! - `completion` does the same after the last sink asking for complete
-//!   prototype notices ([`usd::Interests::PROTOTYPES`]) left.
+//! - `vars` sets `expressionVariables` on a layer 1,000 prims reference, each
+//!   composing 10 prims below the reference.
+//! - `pseudoroot` sets `documentation` on `/` of a layer 20 prims reference,
+//!   and on `/` of the root layer, on a stage that composes the 20,000 prims
+//!   below those references.
+//! - `default` moves the `defaultPrim` of a layer 20 prims reference, 10 of
+//!   them through the field, and adds a prim spec to it while the field is
+//!   absent, on a stage that composes the 20,000 prims below those
+//!   references.
+//! - `completion` resyncs the `instanced` scene while a sink asks for
+//!   complete prototype notices ([`usd::Interests::PROTOTYPES`]), and again
+//!   after it left.
 //!
 //! # Usage
 //! ```bash
@@ -64,6 +78,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::path::Path;
@@ -104,10 +119,16 @@ fn main() -> openusd::Result<()> {
     if runs("reclaim") {
         reclaim()?;
     }
+    if runs("loadable") {
+        loadable()?;
+    }
     if runs("define") {
         define()?;
     }
-    let scenarios: [(&str, Scenario); 9] = [
+    if runs("prune") {
+        prune()?;
+    }
+    let scenarios: [(&str, Scenario); 12] = [
         ("field", field),
         ("metadata", metadata),
         ("properties", properties),
@@ -116,6 +137,9 @@ fn main() -> openusd::Result<()> {
         ("shared", shared),
         ("reentrant", reentrant),
         ("instanced", instanced),
+        ("vars", vars),
+        ("pseudoroot", pseudoroot),
+        ("default", default_prim),
         ("completion", completion),
     ];
     for (name, scenario) in scenarios {
@@ -304,6 +328,56 @@ fn reclaim() -> openusd::Result<()> {
     Ok(())
 }
 
+/// Asks for every loadable prim ([`Stage::find_loadable`]) and the load set
+/// ([`Stage::load_set`]) of a stage of `n` payloads, each composing 10
+/// prims and a payload nested in one of them, opened with nothing loaded
+/// and with everything loaded.
+fn loadable() -> openusd::Result<()> {
+    println!("loadable: find_loadable and load_set over n payloads, each nesting one");
+    for n in [100, 1_000] {
+        let dir = tempfile::tempdir()?;
+        write(dir.path(), "leaf.usda", "def \"Z\" {\n    def \"C\" {}\n}\n")?;
+        let mut body = String::from("def \"Y\" {\n    def \"N\" (payload = @leaf.usda@</Z>) {}\n");
+        for i in 0..10 {
+            writeln!(body, "    def \"C{i}\" {{}}").expect("a string takes text");
+        }
+        body.push_str("}\n");
+        write(dir.path(), "p.usda", &body)?;
+        let mut root = String::new();
+        for i in 0..n {
+            writeln!(root, "def \"P{i}\" (payload = @p.usda@</Y>) {{}}").expect("a string takes text");
+        }
+        for (label, stage) in [
+            ("none", open_none(dir.path(), &root)?),
+            ("all", open(dir.path(), &root)?),
+        ] {
+            stage.traverse(usd::PrimPredicate::default(), |_| {})?;
+            const CALLS: u32 = 5;
+            let (time, tally) = timed(&stage, || {
+                for _ in 0..CALLS {
+                    stage.find_loadable("/")?;
+                }
+                Ok(())
+            })?;
+            row(
+                &format!("n {n:>5} {label:>4}: find_loadable"),
+                time,
+                CALLS,
+                tally,
+                &stage,
+            );
+            let (time, tally) = timed(&stage, || {
+                for _ in 0..CALLS {
+                    stage.load_set()?;
+                }
+                Ok(())
+            })?;
+            row(&format!("n {n:>5} {label:>4}: load_set"), time, CALLS, tally, &stage);
+        }
+    }
+    Ok(())
+}
+
 /// Defines 10,000 prims in one edit of the root layer, reads each, then
 /// removes them all in another: the significant tier at its widest.
 fn define() -> openusd::Result<()> {
@@ -338,6 +412,30 @@ fn define() -> openusd::Result<()> {
         Ok(())
     })?;
     row(&format!("{PRIMS} prims: remove"), time, 1, tally, &stage);
+    Ok(())
+}
+
+/// Removes the attribute of each of 10,000 prims in one root-layer edit.
+fn prune() -> openusd::Result<()> {
+    const PRIMS: usize = 10_000;
+    println!("prune: remove the attribute of each of {PRIMS} prims in one root-layer edit");
+    let dir = tempfile::tempdir()?;
+    let stage = open(dir.path(), &prims_with_x(PRIMS))?;
+    read_x(&stage, PRIMS)?;
+    let root = stage.root_layer().identifier().to_owned();
+    let paths = (0..PRIMS)
+        .map(|i| sdf::path(format!("/P{i}.x")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (time, tally) = timed(&stage, || {
+        stage.edit_layer(&root, |e| {
+            for path in &paths {
+                e.remove_spec(path)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    })?;
+    row(&format!("{PRIMS} attributes: remove"), time, 1, tally, &stage);
     Ok(())
 }
 
@@ -535,6 +633,115 @@ fn instanced(listeners: Listeners) -> openusd::Result<()> {
     })
 }
 
+/// Sets `expressionVariables` on a layer that 1,000 prims reference, each
+/// composing the 10 prims below the reference.
+fn vars(listeners: Listeners) -> openusd::Result<()> {
+    const MOUNTS: usize = 1_000;
+    const CHILDREN: usize = 10;
+    let dir = tempfile::tempdir()?;
+    let mut body = String::from("(\n    expressionVariables = { string NAME = \"a\" }\n)\ndef \"R\" {\n");
+    for c in 0..CHILDREN {
+        writeln!(body, "    def \"C{c}\" {{}}").expect("a string takes text");
+    }
+    body.push_str("}\n");
+    write(dir.path(), "ref.usda", &body)?;
+    let stage = open(dir.path(), &mounting("ref.usda", MOUNTS))?;
+    for i in 0..MOUNTS {
+        for c in 0..CHILDREN {
+            stage.prim(format!("/P{i}/C{c}").as_str())?.is_valid()?;
+        }
+    }
+    let layer = identifier_by_leaf(&stage, "ref.usda");
+    let heard = Rc::new(Heard::default());
+    let _listening = Listening::install(&stage, listeners, &heard)?;
+    measure("1000 mounts", 1, &[&stage], &heard, |queued| {
+        stage.edit_layer(&layer, |e| {
+            e.set_expression_variables(HashMap::from([(
+                "NAME".to_string(),
+                vt::Value::String("b".to_string()),
+            )]))?;
+            queued.mark();
+            Ok(())
+        })?;
+        Ok(())
+    })
+}
+
+/// Sets `documentation` on `/` of a layer that 20 prims reference, each
+/// composing the 1,000 prims below the reference, then on `/` of the root
+/// layer.
+fn pseudoroot(listeners: Listeners) -> openusd::Result<()> {
+    const MOUNTS: usize = 20;
+    const CHILDREN: usize = 500;
+    let dir = tempfile::tempdir()?;
+    write(dir.path(), "ref.usda", &grandchildren("", CHILDREN))?;
+    let stage = open(dir.path(), &mounting("ref.usda", MOUNTS))?;
+    compose_grandchildren(&stage, "P", MOUNTS, CHILDREN)?;
+    let heard = Rc::new(Heard::default());
+    let _listening = Listening::install(&stage, listeners, &heard)?;
+    for (label, layer) in [
+        ("/ of ref.usda", identifier_by_leaf(&stage, "ref.usda")),
+        ("/ of the root layer", stage.root_layer().identifier().to_owned()),
+    ] {
+        measure(label, 1, &[&stage], &heard, |queued| {
+            stage.edit_layer(&layer, |e| {
+                e.pseudo_root_mut()?.set("documentation", "edited");
+                queued.mark();
+                Ok(())
+            })?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// One authoring step of [`default_prim`] on the referenced layer.
+type LayerStep = fn(&mut sdf::LayerEdit<'_>) -> Result<(), sdf::AuthoringError>;
+
+/// Moves the `defaultPrim` of a layer that 10 prims reference through the
+/// field and 10 by naming `/R`, each composing the 1,000 prims below it, read
+/// again before each step: from `/R` to `/S`, then cleared, then a prim spec
+/// added while it is absent, then authored again as `/R`.
+fn default_prim(listeners: Listeners) -> openusd::Result<()> {
+    const MOUNTS: usize = 10;
+    const CHILDREN: usize = 500;
+    let dir = tempfile::tempdir()?;
+    let mut body = grandchildren("(\n    defaultPrim = \"R\"\n)\n", CHILDREN);
+    body.push_str("def \"S\" {}\n");
+    write(dir.path(), "ref.usda", &body)?;
+    let mut root = mounting("ref.usda", MOUNTS);
+    for i in 0..MOUNTS {
+        writeln!(root, "def \"D{i}\" (references = @./ref.usda@) {{}}").expect("a string takes text");
+    }
+    let stage = open(dir.path(), &root)?;
+    compose_grandchildren(&stage, "P", MOUNTS, CHILDREN)?;
+    let layer = identifier_by_leaf(&stage, "ref.usda");
+    let heard = Rc::new(Heard::default());
+    let _listening = Listening::install(&stage, listeners, &heard)?;
+    let steps: [(&str, LayerStep); 4] = [
+        ("/R to /S", |e| e.set_default_prim("S")),
+        ("cleared", |e| e.clear_default_prim()),
+        ("/Z added, no default", |e| {
+            sdf::PrimSpec::new(e.data_mut(), "/Z", sdf::Specifier::Def, "")?;
+            Ok(())
+        }),
+        ("authored as /R", |e| e.set_default_prim("R")),
+    ];
+    for (label, step) in steps {
+        compose_grandchildren(&stage, "P", MOUNTS, CHILDREN)?;
+        compose_grandchildren(&stage, "D", MOUNTS, CHILDREN)?;
+        measure(label, 1, &[&stage], &heard, |queued| {
+            stage.edit_layer(&layer, |e| {
+                step(e)?;
+                queued.mark();
+                Ok(())
+            })?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// Resyncs `/` on the scene [`instanced`] resyncs while a sink asks for
 /// complete prototype notices, and again after it leaves.
 fn completion(listeners: Listeners) -> openusd::Result<()> {
@@ -584,6 +791,28 @@ fn mounting(layer: &str, mounts: usize) -> String {
         writeln!(body, "def \"P{i}\" (references = @./{layer}@</R>) {{}}").expect("a string takes text");
     }
     body
+}
+
+/// A layer body of `header` and a prim `/R` with `children` children
+/// `/R/C{c}`, each with a child `G`.
+fn grandchildren(header: &str, children: usize) -> String {
+    let mut body = format!("{header}def \"R\" {{\n");
+    for c in 0..children {
+        writeln!(body, "    def \"C{c}\" {{\n        def \"G\" {{}}\n    }}").expect("a string takes text");
+    }
+    body.push_str("}\n");
+    body
+}
+
+/// Composes `/{prefix}{i}/C{c}/G` for each of `mounts` mounts of a
+/// [`grandchildren`] layer.
+fn compose_grandchildren(stage: &Stage, prefix: &str, mounts: usize, children: usize) -> openusd::Result<()> {
+    for i in 0..mounts {
+        for c in 0..children {
+            stage.prim(format!("/{prefix}{i}/C{c}/G").as_str())?.is_valid()?;
+        }
+    }
+    Ok(())
 }
 
 /// Reads `/P{i}.v` for each of `mounts` prims, composing them.

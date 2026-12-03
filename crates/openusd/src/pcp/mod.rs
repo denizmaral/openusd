@@ -160,8 +160,8 @@
 //! 3. `Changes::apply` surgically removes the affected entries from the
 //!    cache into its work set, and the stage settles each, rebuilding or
 //!    retiring it, before the edit returns (`IndexCache::settle_pass`). One
-//!    a held store or a suspended settlement leaves settles at the next
-//!    drain, and an index missing from the cache is built as it is read.
+//!    a held store leaves settles at the next drain, and an index missing
+//!    from the cache is built as it is read.
 //!
 //! A reverse `(LayerId, site_path) → prim_index_paths` map (the
 //! `Dependencies` table internal to the cache) makes step 2 cheap: every
@@ -196,8 +196,11 @@
 //! while the value it resolves to can well be cached, as an
 //! [`AttributeQuery`](crate::usd::AttributeQuery) replaying a static value
 //! source does. A clip-sourced value is covered by the same set, since the prim
-//! reading it composes the node that introduced the clips. The stage reports
-//! that set on its own notice channel, distinct from a resync — see
+//! reading it composes the node that introduced the clips. That set restales
+//! the values; the stage's notice reports a narrower one on its own channel,
+//! distinct from a resync (`change::asset_path_report`, C++
+//! `_AddAffectedStagePaths` for a layer stack): the prims with an arc of their
+//! own into such a stack — see
 //! [`usd::ObjectsChanged::asset_paths_resynced`](crate::usd::ObjectsChanged::asset_paths_resynced).
 //!
 //! Layer muting ([`Stage::mute_layer`](crate::usd::Stage::mute_layer) /
@@ -297,26 +300,19 @@
 //!
 //! A reference or payload naming no target prim resolves through the target
 //! layer's `defaultPrim` (`prim_indexer`'s `resolve_default_prim`, C++
-//! `_GetDefaultPrimPath`). C++ tracks that dependency with a culled placeholder
-//! arc grafted at the target's pseudo-root when the field names no prim, so its
-//! site table can find the referrer later. This port records the consultation
-//! directly on the index instead
-//! (`NonSiteDeps::default_prim`) and skips the arc,
-//! which keeps the composed graph free of a node that contributes nothing.
+//! `_GetDefaultPrimPath`). When the field names no prim, the arc still lands
+//! on the target's pseudo-root as a placeholder that composes nothing, as in
+//! C++. The index erases the node and keeps its dependency, which no child
+//! seeds, so an edit anywhere in the target stack names the referrer,
+//! translated through the arc. Every build that consults the field also
+//! records the layer (`NonSiteDeps::default_prim`).
 //!
-//! Two consequences, both deliberate:
-//!
-//! - An edit evicts only the indices that recorded consulting the field. C++
-//!   fans out from the prim path the field used to name — reaching prims that
-//!   referenced that path explicitly and compose identically either way — and
-//!   from the pseudo-root site when there was no prior value, which sweeps in
-//!   every dependent of the layer. The composed results are the same; the set
-//!   recomputed is smaller.
-//! - The resync notice follows C++ where C++ is precise: with a prior value it
-//!   is that site's fanout, over-reporting exactly as C++ does. With none it is
-//!   the recorded consumers rather than every dependent of the layer, since the
-//!   breadth there only compensates for the placeholder this port does not
-//!   create.
+//! An edit of the field evicts only the indices that recorded consulting it.
+//! Its notice is the C++ set, a significant change at the prim path the field
+//! used to name, or at `/` when it named none. That set also names prims that
+//! compose the same either way: one referencing the old path explicitly,
+//! every dependent of the layer when the field was absent, and on the root
+//! layer stack the prim at the old path, or the whole stage.
 //!
 //! # Remaining work
 //!
@@ -797,8 +793,9 @@ pub enum CompositionDiagnostic {
     /// `PcpErrorUnresolvedPrimPath` naming `./defaultPrim`.
     ///
     /// One error rather than three because composition treats the three states
-    /// identically — the arc is skipped and the prim composes without it — so a
-    /// finer diagnostic would draw a distinction nothing downstream acts on.
+    /// identically — the arc lands on a placeholder that composes nothing —
+    /// so a finer diagnostic would draw a distinction nothing downstream acts
+    /// on.
     /// For the same reason the message does not quote the offending value.
     #[error("{arc:?} target @{layer_id}@ defaultPrim does not resolve to a prim (at {site_path})")]
     UnresolvedDefaultPrim {

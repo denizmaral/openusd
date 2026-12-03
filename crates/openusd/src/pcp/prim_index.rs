@@ -97,6 +97,29 @@ pub(crate) struct CulledDependency {
     /// How many of the kept nodes were stronger than this one: its place in
     /// the strength order, for a query about its site.
     pub(crate) rank: usize,
+    /// Whether the node was a direct dependency of the prim
+    /// ([`PrimIndex::direct_subtrees`]), which C++ records a culled
+    /// dependency for alone (`Pcp_AddCulledDependencies`).
+    pub(crate) direct: bool,
+    /// Whether the node was a
+    /// [`DEFAULT_PLACEHOLDER`](super::prim_graph::NodeFlags::DEFAULT_PLACEHOLDER),
+    /// which composed against no stack.
+    pub(crate) placeholder: bool,
+}
+
+/// Which of a dependent's nodes a projection translates a change through: a
+/// C++ `PcpDependencyFlags` mask of `FindSiteDependencies`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DependencyMask {
+    /// Every node but the root, ancestral or direct, virtual or not (the mask
+    /// of C++ `_AddAffectedStagePaths` for a site).
+    NonRoot,
+    /// Every node that is no virtual dependency, the root included (C++
+    /// `PcpDependencyTypeAnyNonVirtual`, the mask of
+    /// `_AddAffectedStagePaths` for a layer stack). C++ `PcpNodeRef::IsInert`
+    /// counts a culled node as inert, so a culled node, kept or erased, is a
+    /// virtual dependency (C++ `PcpClassifyNodeDependency`).
+    NonVirtual,
 }
 
 impl CulledDependency {
@@ -400,6 +423,7 @@ impl PrimIndex {
         if !erasable.contains(&true) {
             return 0;
         }
+        let direct = self.direct_subtrees();
         let mut rank = vec![0; erasable.len()];
         let mut kept = 0;
         for &id in self.graph.strength_order() {
@@ -427,6 +451,8 @@ impl PrimIndex {
                 anchor: anchor.path().clone(),
                 map_to_root: anchor.map_to_root().clone(),
                 rank: rank[node.id().idx()],
+                direct: direct[node.id().idx()],
+                placeholder: node.is_default_placeholder(),
             });
         }
         self.graph.erase(&erasable)
@@ -442,11 +468,83 @@ impl PrimIndex {
         rank
     }
 
+    /// Whether each node, by [`NodeId`], lies in the subtree of a non-root
+    /// node that tracks a dependency and is
+    /// [`TRANSITIVE_DIRECT`](NodeFlags::TRANSITIVE_DIRECT). A node that
+    /// tracks a dependency itself and lies there is a direct dependency of the
+    /// prim, where C++ stores a dependency on a node's site
+    /// (`Pcp_Dependencies::Add`, `_ShouldCheckSubtreeForDependencies`); a
+    /// node read only through the prim's ancestors is not one.
+    ///
+    /// One pass in arena order, which puts each node after its parent.
+    pub(crate) fn direct_subtrees(&self) -> Vec<bool> {
+        let mut under = vec![false; self.graph.len()];
+        for node in self.graph.nodes() {
+            let id = node.id().idx();
+            let parent = node.parent().is_some_and(|parent| {
+                debug_assert!(parent.idx() < id, "a node follows its parent in the arena");
+                under[parent.idx()]
+            });
+            under[id] =
+                parent || (node.arc() != ArcType::Root && node.is_transitive_direct() && tracks_dependency(node));
+        }
+        under
+    }
+
+    /// Appends to `out` the composed paths a change at `changed` reaches
+    /// through this index's direct registration of `site` in `stack` (C++
+    /// `Pcp_ForEachDependentNode` and `_ProcessDependentNode`): it translates
+    /// through every node of the stack `mask` admits whose path prefixes the
+    /// site, an ancestral one included, and every erased direct one.
+    pub(crate) fn project_dependency(
+        &self,
+        stack: LayerStackId,
+        site: &Path,
+        changed: &Path,
+        mask: DependencyMask,
+        out: &mut Vec<Path>,
+    ) {
+        let admits = |node: Node<'_>| match mask {
+            DependencyMask::NonRoot => node.arc() != ArcType::Root,
+            DependencyMask::NonVirtual => !node.is_inert() && !node.is_culled(),
+        };
+        let nodes = self
+            .dependency_nodes()
+            .filter(|&node| admits(node) && node.layer_stack_id() == stack && site.has_prefix(node.path()));
+        out.extend(nodes.filter_map(|node| self.translate_dependency_path(node.id(), changed)));
+        if mask == DependencyMask::NonRoot {
+            out.extend(self.translate_culled(changed, |culled| {
+                culled.direct && culled.layer_stack == stack && site.has_prefix(&culled.site)
+            }));
+        }
+    }
+
+    /// The composed paths a change at `changed` lands on through each erased
+    /// culled node `keep` accepts.
+    pub(crate) fn translate_culled<'a>(
+        &'a self,
+        changed: &'a Path,
+        keep: impl Fn(&CulledDependency) -> bool + 'a,
+    ) -> impl Iterator<Item = Path> + 'a {
+        self.culled
+            .iter()
+            .filter(move |culled| keep(culled))
+            .filter_map(|culled| culled.translate(changed))
+    }
+
     /// The sites of the culled nodes erased from this index, which change
     /// processing reaches the prim through alongside its
     /// [`dependency_nodes`](Self::dependency_nodes).
     pub(crate) fn culled_dependencies(&self) -> &[CulledDependency] {
         &self.culled
+    }
+
+    /// The culled nodes erased from this index that composed against their
+    /// stacks, and that a spec at their site can bring back: every
+    /// [culled dependency](Self::culled_dependencies) but a `defaultPrim`
+    /// placeholder, which composes nothing wherever specs land.
+    pub(crate) fn erased_nodes(&self) -> impl Iterator<Item = &CulledDependency> {
+        self.culled.iter().filter(|culled| !culled.placeholder)
     }
 
     /// Iterates the nodes whose sites must be tracked as dependencies of this
@@ -540,8 +638,7 @@ impl PrimIndex {
 
     /// Layers whose `defaultPrim` this prim's composition consulted, because a
     /// reference or payload named no target prim. Editing that field on one of
-    /// them must recompose this prim, and when the layer had no default the arc
-    /// grafted no node, so this is the dependency's only trace (see
+    /// them must recompose this prim (see
     /// [`NonSiteDeps::default_prim`](super::prim_graph::NonSiteDeps)).
     pub(crate) fn default_prim_layers(&self) -> &[LayerId] {
         self.graph.non_site_deps().map_or(&[][..], |d| &d.default_prim)
@@ -728,7 +825,7 @@ impl PrimIndex {
         // A culled node the graph erased that the spec fills in composes again
         // only through a rebuild (C++ `PcpChanges::DidChangeSpecs` marking the
         // prim in `didChangePrims`).
-        refresh.needs_rebuild |= self.culled.iter().any(|culled| {
+        refresh.needs_rebuild |= self.erased_nodes().any(|culled| {
             culled.site == *path
                 && graph.stack_contains(culled.layer_stack, layer)
                 && stack_has_spec(graph, culled.layer_stack, path)
@@ -1124,8 +1221,11 @@ impl PrimIndex {
             {
                 let _ = write!(out, " origin={}", origin.0);
             }
-            if !node.flags().is_empty() {
-                let _ = write!(out, " {:?}", node.flags());
+            // Directness says how the prim's dependencies are reported, not
+            // how it composes, so the structural dump leaves it out.
+            let flags = node.flags() - NodeFlags::TRANSITIVE_DIRECT;
+            if !flags.is_empty() {
+                let _ = write!(out, " {flags:?}");
             }
             out.push('\n');
 
@@ -1473,9 +1573,10 @@ fn push_node_run(
 
 /// Whether `node`'s site belongs to its prim's dependency set: it contributes
 /// opinions, or it is an inert relocation source whose site an edit must still
-/// recompose the relocated prim through.
+/// recompose the relocated prim through, or an inert `defaultPrim`
+/// placeholder whose stack an edit must reach the prim from.
 fn tracks_dependency(node: Node<'_>) -> bool {
-    !node.is_inert() || node.is_relocate_source()
+    !node.is_inert() || node.is_relocate_source() || node.is_default_placeholder()
 }
 
 /// Whether `node` is one the reverse dependency map records a *site* for.
@@ -1757,6 +1858,46 @@ pub(crate) mod tests {
 
         assert!(index.nodes().any(|n| n.arc() == ArcType::Reference));
         Ok(())
+    }
+
+    /// A reference is a direct dependency of the prim authoring it and of no
+    /// namespace child, which reads it through its parent, but the child's
+    /// own arc beneath that reference is one of the child's, ancestral
+    /// subtree included (C++ `HasTransitiveDirectDependency`).
+    #[test]
+    fn direct_dependencies() {
+        let root = parse_usda(
+            "#usda 1.0
+def \"A\" ( references = </B> ) {}
+def \"B\" {
+  def \"C\" ( references = </D/E> ) {}
+}
+def \"D\" {
+  def \"E\" {}
+}
+",
+        );
+        let layers = vec![sdf::Layer::new("root.usd", root)];
+        let mut stack = LayerGraph::from_layers(layers, 0, sdf::LayerRegistry::default());
+        let direct = |index: &PrimIndex| -> Vec<(ArcType, String)> {
+            let under = index.direct_subtrees();
+            index
+                .dependency_nodes()
+                .filter(|node| under[node.id().idx()])
+                .map(|node| (node.arc(), node.path().to_string()))
+                .collect()
+        };
+
+        let parent = build(&mut stack, "/A");
+        assert_eq!(direct(&parent), [(ArcType::Reference, "/B".to_string())]);
+        let child = build(&mut stack, "/A/C");
+        assert_eq!(direct(&child), [(ArcType::Reference, "/D/E".to_string())]);
+        assert!(
+            child
+                .dependency_nodes()
+                .any(|node| node.path().as_str() == "/B/C" && !node.is_transitive_direct()),
+            "the parent's reference reaches the child ancestrally"
+        );
     }
 
     /// A site resolves to every arena node at its path: several for the prim
@@ -2664,45 +2805,123 @@ def "Prim" (
         Ok(())
     }
 
-    /// A reference to a layer without `defaultPrim` (and no explicit prim path)
-    /// is recorded as a recoverable `UnresolvedDefaultPrim` error and skipped.
-    #[test]
-    fn missing_default_prim_recorded() -> Result<()> {
-        let root = parse_usda(
-            r#"#usda 1.0
-def "Prim" (
-    references = @target.usda@
-)
-{
-    custom string marker = "ok"
-}
-"#,
-        );
-        let target = parse_usda("#usda 1.0\ndef \"Foo\" {}\n");
-        let layers = vec![
-            sdf::Layer::new("root.usda", root),
-            sdf::Layer::new("target.usda", target),
-        ];
+    /// Builds `prim` over `layers`, each `(identifier, text)`, the first the
+    /// root layer.
+    fn build_over(prim: &str, layers: &[(&str, &str)]) -> Result<(PrimIndex, Vec<CompositionDiagnostic>)> {
+        let layers = layers
+            .iter()
+            .map(|(id, text)| sdf::Layer::new(*id, parse_usda(text)))
+            .collect();
         let stack = LayerGraph::from_layers(layers, 0, sdf::LayerRegistry::default());
-
         let (index, errors, _pending, _deps, _copied) = PrimIndex::build_with_cache(
-            &Path::new("/Prim").unwrap(),
+            &Path::new(prim).unwrap(),
             stack.read_view().shared(),
             &CompositionContext::default(),
             &VariantFallbackMap::new(),
             Seeds::default(),
             true,
         )?;
+        Ok((index, errors.into_iter().collect()))
+    }
+
+    /// The direct `defaultPrim` placeholder dependencies `index` keeps at a
+    /// pseudo-root.
+    fn placeholders(index: &PrimIndex) -> usize {
+        index
+            .culled_dependencies()
+            .iter()
+            .filter(|culled| culled.placeholder && culled.direct)
+            .count()
+    }
+
+    /// A reference to a layer without `defaultPrim` (and no explicit prim path)
+    /// records one recoverable `UnresolvedDefaultPrim` error and lands on the
+    /// target's pseudo-root as a placeholder that composes nothing (C++
+    /// 26.08): the index erases it and keeps its dependency, which no child
+    /// seeds.
+    #[test]
+    fn missing_default_prim_recorded() -> Result<()> {
+        let (index, errors) = build_over(
+            "/Prim",
+            &[
+                (
+                    "root.usda",
+                    "#usda 1.0\ndef \"Prim\" (\n    references = @target.usda@\n)\n{\n    custom string marker = \"ok\"\n}\n",
+                ),
+                ("target.usda", "#usda 1.0\ndef \"Foo\" {}\n"),
+            ],
+        )?;
         assert!(
-            errors
-                .iter()
-                .any(|e| matches!(e, CompositionDiagnostic::UnresolvedDefaultPrim { .. })),
-            "expected a recorded UnresolvedDefaultPrim error, got {errors:?}"
+            matches!(errors.as_slice(), [CompositionDiagnostic::UnresolvedDefaultPrim { .. }]),
+            "expected one UnresolvedDefaultPrim error, got {errors:?}"
         );
+        assert_eq!(placeholders(&index), 1);
+        assert_eq!(index.all_nodes().count(), 1, "only the prim's own opinion composes");
+        Ok(())
+    }
+
+    /// A placeholder an ancestral sub-index deepens counts the specs at its
+    /// site: an outer reference whose target only the placeholder's stack
+    /// defines resolves, and one it does not define is reported (C++ 26.08).
+    #[test]
+    fn deepened_default_placeholder() -> Result<()> {
+        let layers = |target: &'static str| {
+            [
+                (
+                    "root.usda",
+                    "#usda 1.0\ndef \"Mount\" (\n    references = @mid.usda@</A/B>\n)\n{\n}\n",
+                ),
+                (
+                    "mid.usda",
+                    "#usda 1.0\ndef \"A\" (\n    references = @t.usda@\n)\n{\n}\n",
+                ),
+                ("t.usda", target),
+            ]
+        };
+        let (index, errors) = build_over("/Mount", &layers("#usda 1.0\ndef \"B\" {}\n"))?;
         assert!(
-            !index.is_empty(),
-            "the prim's local opinion must survive the skipped arc"
+            matches!(errors.as_slice(), [CompositionDiagnostic::UnresolvedDefaultPrim { .. }]),
+            "expected one UnresolvedDefaultPrim error, got {errors:?}"
         );
+        assert!(index.culled_dependencies().iter().any(|culled| culled.placeholder));
+        let (_, errors) = build_over("/Mount", &layers("#usda 1.0\ndef \"Q\" {}\n"))?;
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [
+                    CompositionDiagnostic::UnresolvedDefaultPrim { .. },
+                    CompositionDiagnostic::UnresolvedPrimPath { .. }
+                ]
+            ),
+            "expected the default and the outer target reported, got {errors:?}"
+        );
+        Ok(())
+    }
+
+    /// The placeholder a grafted sub-index carries is erased and kept as a
+    /// dependency the same way, with the one diagnostic its own build
+    /// recorded (C++ 26.08).
+    #[test]
+    fn grafted_default_placeholder() -> Result<()> {
+        let (index, errors) = build_over(
+            "/Mount",
+            &[
+                (
+                    "root.usda",
+                    "#usda 1.0\ndef \"Mount\" (\n    references = @mid.usda@</A/B>\n)\n{\n}\n",
+                ),
+                (
+                    "mid.usda",
+                    "#usda 1.0\ndef \"A\" {\n    def \"B\" (\n        references = @third.usda@\n    )\n    {\n    }\n}\n",
+                ),
+                ("third.usda", "#usda 1.0\ndef \"Foo\" {}\n"),
+            ],
+        )?;
+        assert!(
+            matches!(errors.as_slice(), [CompositionDiagnostic::UnresolvedDefaultPrim { .. }]),
+            "expected one UnresolvedDefaultPrim error, got {errors:?}"
+        );
+        assert_eq!(placeholders(&index), 1);
         Ok(())
     }
 

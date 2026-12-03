@@ -19,6 +19,7 @@
 // would have no producer.
 
 use std::collections::{BTreeMap, HashSet};
+use std::hash::Hash;
 
 use bitflags::bitflags;
 
@@ -37,6 +38,9 @@ use crate::vt::Value;
 #[derive(Debug, Default, Clone)]
 pub struct ChangeList {
     entries: Vec<(Path, ChangeEntry)>,
+    /// Each spec the edit created, removed or replaced
+    /// ([`specs`](Self::specs)).
+    specs: Vec<(Path, SpecChange)>,
     /// Whether the edit reloaded the layer's content from its asset
     /// ([`did_reload_content`](Self::did_reload_content)).
     reloaded: bool,
@@ -94,6 +98,21 @@ pub enum FieldChange {
     /// the base held, or stays unauthored. C++ `SdfChangeList` keeps such a
     /// field among an entry's `infoChanged`, its old and new values equal.
     Restored,
+}
+
+/// What an edit did to the spec at a path as a whole, read from the staged
+/// overlay: the spec's own record, of every spec type alike, apart from the
+/// [`ChangeFlags`] that tell a consumer what composition must redo. A
+/// transaction's inverse and its replay re-create or remove each spec it
+/// names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecChange {
+    /// The edit created the spec where the base held none.
+    Created,
+    /// The edit removed the spec the base held.
+    Removed,
+    /// The edit removed the spec the base held and created one in its place.
+    Replaced,
 }
 
 bitflags! {
@@ -226,7 +245,7 @@ impl ChangeEntry {
     /// [`info_changed`](Self::info_changed) without the structural child-name
     /// lists.
     pub fn authored_fields(&self) -> impl Iterator<Item = &tf::Token> {
-        self.info_changed().filter(|f| !super::is_children_field(f.as_str()))
+        self.info_changed().filter(|f| !super::is_bookkeeping_field(f.as_str()))
     }
 
     /// The [`authored_fields`](Self::authored_fields) whose value the edit
@@ -234,7 +253,7 @@ impl ChangeEntry {
     /// ([`FieldChange::Restored`]).
     pub fn net_fields(&self) -> impl Iterator<Item = &tf::Token> {
         self.fields()
-            .filter(|(field, change)| *change != FieldChange::Restored && !super::is_children_field(field.as_str()))
+            .filter(|(field, change)| *change != FieldChange::Restored && !super::is_bookkeeping_field(field.as_str()))
             .map(|(field, _)| field)
     }
 
@@ -252,10 +271,25 @@ impl ChangeList {
         Self::default()
     }
 
-    /// Returns `true` if no entries were recorded, the layer was not
-    /// reloaded, and no package it lies in changed.
+    /// Returns `true` if no entries were recorded, no spec was created,
+    /// removed or replaced, the layer was not reloaded, and no package it lies
+    /// in changed.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && !self.reloaded && !self.package_changed
+        self.entries.is_empty() && self.specs.is_empty() && !self.reloaded && !self.package_changed
+    }
+
+    /// Whether the edit changed the layer's content: it recorded an entry,
+    /// or created, removed or replaced a spec.
+    pub fn changes_content(&self) -> bool {
+        !self.entries.is_empty() || !self.specs.is_empty()
+    }
+
+    /// Each spec the edit created, removed or replaced, with what it did:
+    /// every spec type alike, one holding no field among them, in no
+    /// particular order. A spec the edit created and removed again is not
+    /// listed.
+    pub fn specs(&self) -> &[(Path, SpecChange)] {
+        &self.specs
     }
 
     /// Whether the edit reloaded the layer's content from its asset (C++
@@ -305,10 +339,11 @@ impl ChangeList {
         &mut self.entries.last_mut().expect("just pushed").1
     }
 
-    /// Discard all recorded entries and the reload and package marks,
-    /// retaining the backing allocation.
+    /// Discard all recorded entries and spec changes and the reload and
+    /// package marks, retaining the backing allocation.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.specs.clear();
         self.reloaded = false;
         self.package_changed = false;
     }
@@ -337,9 +372,19 @@ impl ChangeList {
     /// whose observers keep the record hands it on and starts the next anew.
     pub(crate) fn update<T: AbstractData>(&mut self, cow: &CowData<T>) {
         self.entries.clear();
+        self.specs.clear();
         let base = cow.base();
         for (path, patch) in cow.overlay() {
             let mut entry = ChangeEntry::default();
+            let spec = match patch {
+                Patch::Created { .. } if base.has_spec(path) => Some(SpecChange::Replaced),
+                Patch::Created { .. } => Some(SpecChange::Created),
+                Patch::Tombstone { .. } => Some(SpecChange::Removed),
+                Patch::Edited { .. } => None,
+            };
+            if let Some(spec) = spec {
+                self.specs.push((path.clone(), spec));
+            }
             match patch {
                 Patch::Created { spec, changed } => {
                     // A create over a pre-existing spec replaces it. Its removal
@@ -358,12 +403,17 @@ impl ChangeList {
                         entry.flags |= remove_flag(base, path, ty, &base_fields);
                     }
                     match spec.ty {
-                        SpecType::Prim | SpecType::Attribute | SpecType::Relationship => {
-                            // A created prim/property carries its shape in the add
-                            // flag; record every field except the auto-stamped
-                            // `specifier` (significant on every spec, and already
-                            // implied by the flag). Over a fresh path every field
-                            // is new, so only a replacement diffs against the base.
+                        SpecType::Prim
+                        | SpecType::Variant
+                        | SpecType::VariantSet
+                        | SpecType::Attribute
+                        | SpecType::Relationship => {
+                            // A created prim, variant or property carries its
+                            // shape in the add flag; record every field except the
+                            // auto-stamped `specifier` (significant on every spec,
+                            // and already implied by the flag). Over a fresh path
+                            // every field is new, so only a replacement diffs
+                            // against the base.
                             entry.flags |= add_flag(spec);
                             for (field, value) in &spec.fields {
                                 if field == FieldKey::Specifier.as_str() {
@@ -376,9 +426,10 @@ impl ChangeList {
                             }
                         }
                         _ => {
-                            // Scaffolding (pseudo-root, variant set/variant) gets
-                            // no add flag; record each authored field that differs
-                            // from the base — all of them on a fresh create.
+                            // The pseudo-root and the specs held beneath a
+                            // property get no add flag; record each authored
+                            // field that differs from the base — all of them on a
+                            // fresh create.
                             for (field, value) in &spec.fields {
                                 note_field_change(&mut entry, base, path, field, value);
                             }
@@ -521,7 +572,7 @@ fn order_flag(field: &str) -> ChangeFlags {
 /// parent as it was.
 fn note_restored<'a>(entry: &mut ChangeEntry, changed: impl IntoIterator<Item = &'a String>) {
     for field in changed {
-        let internal = super::is_children_field(field) && field != ChildrenKey::VariantSetChildren.as_str();
+        let internal = super::is_bookkeeping_field(field) && field != ChildrenKey::VariantSetChildren.as_str();
         if internal || entry.changed(field) {
             continue;
         }
@@ -546,24 +597,33 @@ fn children_flag(field: &str) -> ChangeFlags {
 
 /// Whether staging `new` over `old` in the child-name list `field` only
 /// permutes it: the same names in another order (C++ `_IsOrderChangeOnly`).
+/// Lists of different lengths are told apart without hashing either.
 pub(super) fn permutes(field: &str, old: &Value, new: &Value) -> bool {
-    !children_change(field, Some(old), new).1.is_empty()
+    let same_length = matches!((old, new), (Value::TokenVec(old), Value::TokenVec(new)) if old.len() == new.len());
+    same_length && !children_change(field, Some(old), new).1.is_empty()
 }
 
-/// How staging `new` over a different `old` in a `primChildren` or
-/// `propertyChildren` list orders it: whether the names both lists hold come in
-/// another order, whatever names were added or removed, and the reorder flag
-/// that raises. Only a list holding the same names in another order raises the
-/// flag (C++ `_IsOrderChangeOnly`); a child spec that comes or goes reports
-/// itself through its own entry.
+/// How staging `new` over a different `old` in a children field orders it:
+/// whether the entries both lists hold come in another order, whatever
+/// entries were added or removed, and the reorder flag that raises. Only a
+/// `primChildren` or `propertyChildren` list holding the same names in
+/// another order raises the flag (C++ `_IsOrderChangeOnly`); a child spec
+/// that comes or goes reports itself through its own entry.
 fn children_change(field: &str, old: Option<&Value>, new: &Value) -> (bool, ChangeFlags) {
-    let flag = children_flag(field);
-    if flag.is_empty() {
-        return (false, ChangeFlags::empty());
+    match (old, new) {
+        (Some(Value::TokenVec(old)), Value::TokenVec(new)) if ChildrenKey::from_name(field).is_some() => {
+            list_change(old, new, children_flag(field))
+        }
+        (Some(Value::PathVec(old)), Value::PathVec(new)) if ChildrenKey::from_name(field).is_some() => {
+            list_change(old, new, children_flag(field))
+        }
+        _ => (false, ChangeFlags::empty()),
     }
-    let (Some(Value::TokenVec(old)), Value::TokenVec(new)) = (old, new) else {
-        return (false, ChangeFlags::empty());
-    };
+}
+
+/// [`children_change`] over the entries of one list, raising `flag` for a
+/// permutation.
+fn list_change<T: Eq + Hash>(old: &[T], new: &[T], flag: ChangeFlags) -> (bool, ChangeFlags) {
     // A list that only grew at its end keeps its order. TODO(perf): every
     // other change hashes both lists.
     if new.starts_with(old) {
@@ -583,14 +643,16 @@ fn children_change(field: &str, old: Option<&Value>, new: &Value) -> (bool, Chan
 /// see torn down, so a structural removal reaches it with the same `info_changed`
 /// signal the matching add carries.
 ///
-/// A prim removal surfaces every authored field (except the auto-stamped
-/// `specifier`) — an `over` that carried `references` / `active` must reach the
-/// significant-tier classifier. A property removal surfaces only a torn-down
-/// `targetPaths` / `connectionPaths`, which restales the composed targets a query
-/// memoized; an attribute's value fields are not info changes on removal, so
-/// surfacing them would misreport the removal as a changed-info edit on a property
-/// that no longer exists. Scaffolding specs (variant, pseudo-root) carry no removal
-/// flag and no fields.
+/// A prim, variant or variant set removal surfaces every authored field
+/// (except the auto-stamped `specifier`) — an `over` or a variant that
+/// carried `references` / `active` must reach the significant-tier
+/// classifier. A
+/// property removal surfaces only a torn-down `targetPaths` /
+/// `connectionPaths`, which restales the composed targets a query memoized; an
+/// attribute's value fields are not info changes on removal, so surfacing them
+/// would misreport the removal as a changed-info edit on a property that no
+/// longer exists. The pseudo-root and the specs held beneath a property carry
+/// no removal flag and no fields.
 //
 // TODO(perf): the prim path's `list_fields` allocates a `Vec<String>` and clones
 // every field name on the `Data` backend, and `note_field` re-interns each
@@ -598,7 +660,7 @@ fn children_change(field: &str, old: Option<&Value>, new: &Value) -> (bool, Chan
 // and the clones (the token intern stays, since the backend keys are `String`).
 fn note_removal(entry: &mut ChangeEntry, data: &dyn AbstractData, path: &Path) {
     match data.spec_type(path) {
-        Some(ty @ SpecType::Prim) => {
+        Some(ty @ (SpecType::Prim | SpecType::Variant | SpecType::VariantSet)) => {
             let fields = data.list_fields(path).unwrap_or_default();
             entry.flags |= remove_flag(data, path, ty, &fields);
             for field in fields.iter().filter(|field| *field != FieldKey::Specifier.as_str()) {
@@ -618,13 +680,14 @@ fn note_removal(entry: &mut ChangeEntry, data: &dyn AbstractData, path: &Path) {
 }
 
 /// The add flag a created `spec` implies, by its final type, specifier and
-/// type name: an untyped `over` prim is an inert add, any other prim a
-/// non-inert one (C++ `SdfPrimSpec::_New`), an attribute/relationship a
-/// property add. Scaffolding specs (pseudo-root, variant set/variant) imply no
-/// add flag.
+/// type name: an untyped `over` prim, variant or variant set is an inert add,
+/// any other a non-inert one (C++ `SdfPrimSpec::_New`, and
+/// `Sdf_ChangeManager::DidAddSpec`, which reports a variant selection path as
+/// a prim), an attribute/relationship a property add. The pseudo-root and the
+/// specs held beneath a property imply no add flag.
 fn add_flag(spec: &SpecData) -> ChangeFlags {
     match spec.ty {
-        SpecType::Prim => {
+        SpecType::Prim | SpecType::Variant | SpecType::VariantSet => {
             let over = !defining(spec.get(FieldKey::Specifier.as_str()));
             let typed = matches!(spec.get(FieldKey::TypeName.as_str()), Some(Value::Token(name)) if !name.is_empty());
             match over && !typed {
@@ -638,9 +701,11 @@ fn add_flag(spec: &SpecData) -> ChangeFlags {
 }
 
 /// The removal flag for the spec of type `ty` at `path`, holding `fields`. A
-/// prim removal is inert when the prim holds no field but its `specifier` and
-/// child names, and is not a `def` or `class` (C++ `SdfLayer::_IsInert`).
-/// Scaffolding specs (variant set/variant, pseudo-root) carry no removal flag.
+/// prim, variant or variant set removal is inert when the spec holds no field
+/// but its `specifier` and child names, and is not a `def` or `class` (C++
+/// `SdfLayer::_IsInert`; `Sdf_ChangeManager::DidRemoveSpec` reports a variant
+/// selection path as a prim). The pseudo-root and the specs held beneath a
+/// property carry no removal flag.
 //
 // TODO: C++ `SdfLayer::_DeleteSpec` weighs the whole subtree it removes
 // (`_IsInertSubtree`), so an inert `over` removed with a non-inert descendant
@@ -651,7 +716,7 @@ fn add_flag(spec: &SpecData) -> ChangeFlags {
 // specs one took together.
 fn remove_flag(data: &dyn AbstractData, path: &Path, ty: SpecType, fields: &[String]) -> ChangeFlags {
     match ty {
-        SpecType::Prim => {
+        SpecType::Prim | SpecType::Variant | SpecType::VariantSet => {
             let inert = super::holds_only_required(fields, true)
                 && !defining(
                     data.try_field(path, FieldKey::Specifier.as_str())
@@ -696,7 +761,9 @@ fn flag_for_field(field: &str) -> ChangeFlags {
 mod tests {
     use super::*;
     use crate::sdf::spec::remove_spec;
-    use crate::sdf::{AttributeSpec, ChildrenKey, Data, PathListOp, PrimSpec, ReferenceListOp, Variability};
+    use crate::sdf::{
+        AttributeSpec, ChildEntry, ChildrenKey, Data, PathListOp, PrimSpec, ReferenceListOp, Variability,
+    };
 
     fn p(s: &str) -> Path {
         Path::new(s).expect("valid path")
@@ -729,6 +796,51 @@ mod tests {
         let mut cow = CowData::new(base);
         author(&mut cow);
         ChangeList::from_overlay(&cow)
+    }
+
+    /// Each spec an edit creates, removes or replaces is recorded with what
+    /// happened to it, whatever its type, one holding no field included, so
+    /// an edit of such specs alone is no empty record.
+    #[test]
+    fn spec_lifecycle() {
+        let mut base = Data::rooted();
+        base.create_spec(p("/A.r[/Gone]"), SpecType::RelationshipTarget);
+        base.create_spec(p("/A.r[/Kept]"), SpecType::RelationshipTarget);
+        let changes = derive(base, |cow| {
+            cow.create_spec(p("/A.r[/New]"), SpecType::RelationshipTarget);
+            cow.erase_spec(&p("/A.r[/Gone]"));
+            cow.create_spec(p("/A.r[/Kept]"), SpecType::Connection);
+            cow.create_spec(p("/A.r[/Brief]"), SpecType::RelationshipTarget);
+            cow.erase_spec(&p("/A.r[/Brief]"));
+        });
+        assert!(changes.entries().is_empty());
+        assert!(!changes.is_empty() && changes.changes_content());
+        let mut specs: Vec<_> = changes
+            .specs()
+            .iter()
+            .map(|(path, change)| (path.as_str(), *change))
+            .collect();
+        specs.sort_by_key(|(path, _)| *path);
+        assert_eq!(
+            specs,
+            [
+                ("/A.r[/Gone]", SpecChange::Removed),
+                ("/A.r[/Kept]", SpecChange::Replaced),
+                ("/A.r[/New]", SpecChange::Created),
+            ]
+        );
+    }
+
+    /// A child list that gains or loses names does not only permute it, and
+    /// says so before hashing either list.
+    #[test]
+    fn permutes_same_names() {
+        let names = |names: &[&str]| Value::TokenVec(names.iter().map(|&name| tf::Token::from(name)).collect());
+        let field = ChildrenKey::PrimChildren.as_str();
+        assert!(permutes(field, &names(&["a", "b"]), &names(&["b", "a"])));
+        assert!(!permutes(field, &names(&["a", "b", "c"]), &names(&["b", "a"])));
+        assert!(!permutes(field, &names(&["a", "b"]), &names(&["a", "b"])));
+        assert!(!permutes(field, &names(&["a", "b"]), &names(&["c", "a"])));
     }
 
     /// `presence_changed` separates a field appearing or disappearing from one
@@ -1310,7 +1422,7 @@ mod tests {
             ];
             for (path, list, name) in writes {
                 if push {
-                    cow.push_child(&p(path), children, tf::Token::from(name))
+                    cow.push_child(&p(path), children, ChildEntry::from(name))
                         .expect("pushes");
                 } else {
                     cow.set_field(&p(path), children, names(list));
